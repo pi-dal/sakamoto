@@ -44,12 +44,16 @@ func TestConfigurationEditingEndToEnd(t *testing.T) {
 	set("mixed_port", "2555")
 	set("check_interval", "45s")
 	set("icloud_files", "nodes.txt, sources/extra.conf")
+	set("s3_include_conf", "off")
 	if err := controller.SaveConfiguration(context.Background(), draft); err != nil {
 		t.Fatal(err)
 	}
 	updated, err := config.Load(path)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if updated.S3.ConfIncluded() {
+		t.Fatal("device-local S3 conf scope was not persisted")
 	}
 	if updated.ChainEnabled || updated.MixedInbound.Port != 2555 || updated.CheckInterval.String() != "45s" || updated.API.Secret != originalSecret {
 		t.Fatalf("valid configuration was not persisted safely: %+v", updated)

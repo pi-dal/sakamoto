@@ -17,7 +17,7 @@ unchanged. No JavaScript frontend is used.
 | Core health check | Core API and configured DNS | Core API only | Core API only |
 | Repair, confirmed reconnect and watcher recovery | Existing supervisor/watcher | External service owns recovery | External service owns recovery |
 | Resident entry point | Menu bar status item | Notification area | AppIndicator menu |
-| Panel placement | Native NSPopover | Taskbar flyout | Desktop/compositor-managed utility panel |
+| Panel placement | Native NSPanel anchored to the menu bar icon | Taskbar flyout | Desktop/compositor-managed utility panel |
 | Tunnel connect/disconnect | Existing sakamoto supervisor | External core service | External core service |
 | Advanced editing | Bundled TUI and config folder | Config folder | Config folder |
 | Launch at login | Opt-in OS integration | Opt-in OS integration | Opt-in desktop autostart |
@@ -48,7 +48,7 @@ icon. macOS uses a monochrome template icon tinted by the system.
 
 ## Build and run
 
-Use the repository's mise toolchain (Go 1.27.1, Python 3.14). macOS bundles require
+Use the repository's mise toolchain (Go 1.27.3, Python 3.14). macOS bundles require
 macOS 12+ and Xcode command-line tools. The other targets build without CGO;
 building a Windows/Linux binary on a Mac does not validate its native runtime.
 
@@ -123,7 +123,7 @@ Reopening immediately refreshes and creates new observations; cached state is
 not presented as current connectivity. Node/mode snapshots and list-engine
 bindings are released on hide. Explicitly requested bounded operations
 can finish after hiding. The independent supervisor/watcher keep their own
-responsibilities. List view state is recreated for every new popover engine so a
+responsibilities. List view state is recreated for every new flyout engine so a
 reopened panel cannot reuse an invalid engine.
 
 The **Connections** action opens a separate searchable list of active targets,
@@ -216,10 +216,16 @@ Artifacts under `dist/menubar-verification/` include:
 - `resident-repair-e2e.json`: idle observations and public repair/recovery protocol results.
 - `repair-view-e2e.json`, `repair-*.png`: input-driven checks, reconnect confirmation and repair content.
 - `controller-e2e.json`, `external-core-e2e.json`: service/API boundaries.
-- `controls-view-e2e.json`, `settings-*.png`: routing/group keyboard choices, appearance persistence, login switching, search clearing, popup themes and opaque Radix backgrounds.
-- `panel-workflow.json`, `panel-*.png`: shared event workflow and renders.
+- `controls-view-e2e.json`, `settings-*.png`: demo connection controls, displayed latency, keyboard choices, appearance persistence, login switching, search clearing and popup themes.
 - `shared-external-*.png`: Unicode/long-name and external ownership renders.
-- `native-app.json`, `macos-*.png` or `desktop-*.png`: packaged demo lifecycle and screenshots. The macOS receipt includes AppKit click and keyboard checks for opening Settings, editing configuration and returning to the tray panel.
+- `native-app.json`, `macos-*.png` or `desktop-*.png` record the packaged demo
+  lifecycle and captures. The macOS receipt verifies MyGo’s `NSPanel` flyout and
+  checks AppKit input for Connections, Settings, configuration editing and the
+  return to the tray panel. For system mouse routing, run `mise run gui:demo`
+  on an unlocked Mac. Dismiss the demo panel, then open it from the menu bar
+  icon. Click an empty area inside the panel, open Connections and go back,
+  then open Settings. Reopen the panel and check that clicking outside it or
+  clicking the menu bar icon again dismisses it.
 
 Native verification always requires `--demo`. macOS tries system window capture
 first, then records a content-only fallback when the current session cannot

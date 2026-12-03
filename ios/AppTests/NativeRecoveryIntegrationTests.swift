@@ -7,6 +7,25 @@ import SakamotoKit
 /// fixture uses loopback only and never starts or stops an installed VPN.
 @MainActor
 final class NativeRecoveryIntegrationTests: XCTestCase {
+    func testRollbackReferenceSurvivesSavingAnotherRevision() throws {
+        let id = UUID().uuidString
+        let first = TunnelStartOptions(configContent: #"{"route":{"final":"proxy"}}"#, profileID: id)
+        let second = TunnelStartOptions(configContent: #"{"route":{"final":"direct"}}"#, profileID: id)
+        let third = TunnelStartOptions(configContent: #"{"route":{"final":"next"}}"#, profileID: id)
+        let previous = try first.storedReference()
+        try first.confirmStoredReference(previous)
+        let candidate = try second.storedReference()
+        XCTAssertEqual(TunnelStartOptions(providerConfiguration: candidate), second)
+        XCTAssertEqual(TunnelStartOptions(providerConfiguration: previous), first)
+        try second.confirmStoredReference(candidate)
+        let newest = try third.storedReference()
+        try first.confirmStoredReference(previous) // stale acknowledgment
+        XCTAssertEqual(TunnelStartOptions(providerConfiguration: newest), third)
+        try third.confirmStoredReference(newest)
+        XCTAssertNil(TunnelStartOptions(providerConfiguration: previous))
+        XCTAssertEqual(TunnelStartOptions(providerConfiguration: candidate), second)
+    }
+
     func testOneAutomaticRelaunchWaitsForAdmissionAndPreservesCrashBudget() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)

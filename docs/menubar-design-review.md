@@ -9,8 +9,8 @@ appearances. macOS system capture fails in the current session; Windows/Linux
 are cross-compiled locally and have no local native desktop session to inspect.
 No cross-build or shared render is labeled as a native OS capture.
 
-Content evidence is available in `dist/menubar-verification/panel-*.png`,
-`settings-*.png`, `repair-*.png` and `shared-external-*.png`. These are shared MyGo
+Content evidence is available in `dist/menubar-verification/settings-*.png`,
+`repair-*.png` and `shared-external-*.png`. These are shared MyGo
 view renders on the test host. `macos-*.png` is the packaged application content
 with recorded capture provenance, including an opaque Radix Slate background
 when system capture is unavailable. These establish content hierarchy and
@@ -44,8 +44,7 @@ results, pending route tests and interruption consequences at confirmation.
 
 `controls-view-e2e.json` and settings/menu renders cover pointer/keyboard routing,
 group choice, appearance persistence, Escape-to-clear, disabled demo startup,
-explicit live startup callbacks, exact Radix background pixels on a material
-host and no resting animation frames. Popup controls use MyGo bases so styling
+explicit live startup callbacks and idle rendering. Popup controls use MyGo bases so styling
 does not replace native text input, focus and accessibility behavior. Radix's
 license ships in all six platform packages.
 

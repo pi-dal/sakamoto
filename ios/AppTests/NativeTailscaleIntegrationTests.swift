@@ -86,10 +86,20 @@ final class NativeTailscaleIntegrationTests: XCTestCase {
         error = nil
         XCTAssertTrue(LibboxCheckConfig(disabled, &error))
         if let error { throw error }
+        let skipped = try TailscaleConfigInjection.forTunnel(disabled) {
+            XCTFail("Disabled profile accessed the Tailscale key")
+            return nil
+        }
+        XCTAssertEqual(skipped, disabled)
         let reenabled = try TailscaleEndpointProvisioning.enable(options: TailscaleEndpointOptions(), in: disabled)
         let restored = try ProviderExperimentRunner.prepared(TunnelStartOptions(configContent: reenabled), root: root).0
         error = nil
-        XCTAssertTrue(LibboxCheckConfig(restored, &error))
+        let marker = UUID().uuidString
+        let runtime = try TailscaleConfigInjection.forTunnel(restored) { marker }
+        let runtimeDocument = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(runtime.utf8)) as? [String: Any])
+        let endpoints = try XCTUnwrap(runtimeDocument["endpoints"] as? [[String: Any]])
+        XCTAssertTrue(endpoints.first(where: { $0["type"] as? String == "tailscale" })?["auth_key"] as? String == marker)
+        XCTAssertTrue(LibboxCheckConfig(runtime, &error))
         if let error { throw error }
         let report: [String: Any] = ["idempotent": prepared == reapplied, "shortcut_before_sniff": true, "disabled_core_config_valid": true, "reenabled_core_config_valid": true]
         let attachment = XCTAttachment(data: try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]), uniformTypeIdentifier: "public.json")

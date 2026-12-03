@@ -9,6 +9,11 @@ on:
       - 'scripts/libbox-tests/**'
       - 'scripts/patch-libbox-location.py'
       - 'scripts/patch-libbox-network.py'
+      - 'scripts/patch-libbox-snapshot.py'
+      - 'scripts/patch-libbox-builder.py'
+      - 'scripts/test-libbox-patches.py'
+      - 'scripts/test-libbox-network.py'
+      - 'ios/scripts/test-libbox-profile.py'
       - 'scripts/mobile-go.py'
       - 'scripts/go-size-profile.json'
       - 'scripts/test-mobile-go.py'
@@ -27,6 +32,11 @@ on:
       - 'scripts/libbox-tests/**'
       - 'scripts/patch-libbox-location.py'
       - 'scripts/patch-libbox-network.py'
+      - 'scripts/patch-libbox-snapshot.py'
+      - 'scripts/patch-libbox-builder.py'
+      - 'scripts/test-libbox-patches.py'
+      - 'scripts/test-libbox-network.py'
+      - 'ios/scripts/test-libbox-profile.py'
       - 'scripts/mobile-go.py'
       - 'scripts/go-size-profile.json'
       - 'scripts/test-mobile-go.py'
@@ -86,9 +96,6 @@ jobs:
           restore-keys: |
             ios-go-${{ runner.os }}-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-
 
-      - name: Check mobile compiler policy
-        run: python3 scripts/test-mobile-go.py
-
       - name: Prepare mobile tool paths
         run: mise run mobile:tools
 
@@ -97,17 +104,36 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ios/Frameworks
-          key: ios-frameworks-v4-combined-${{ runner.os }}-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-${{ hashFiles('mise.toml', 'go.mod', 'go.sum', 'pkg/**', 'internal/**', 'ios/scripts/build-*.sh', 'ios/scripts/patch-tailscale-derp.py', 'ios/scripts/patch-libbox-profile.py', 'ios/scripts/flatten-gomobile-framework.sh', 'ios/scripts/share-libbox.py', 'scripts/patch-libbox-location.py', 'scripts/patch-libbox-network.py', 'scripts/libbox/**', 'scripts/libbox-tests/**', 'scripts/mobile-go.py', 'scripts/go-size-profile.json') }}
+          key: ios-frameworks-v4-combined-${{ runner.os }}-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-${{ hashFiles('mise.toml', 'go.mod', 'go.sum', 'pkg/**', 'internal/**', 'ios/scripts/build-*.sh', 'ios/scripts/patch-tailscale-derp.py', 'ios/scripts/patch-libbox-profile.py', 'ios/scripts/flatten-gomobile-framework.sh', 'ios/scripts/share-libbox.py', 'scripts/patch-libbox-location.py', 'scripts/patch-libbox-network.py', 'scripts/patch-libbox-snapshot.py', 'scripts/patch-libbox-builder.py', 'scripts/libbox/**', 'scripts/libbox-tests/**', 'scripts/mobile-go.py', 'scripts/go-size-profile.json') }}
+
+      # Runs even on a framework cache hit: the patches must still apply to
+      # the pinned upstream and keep their behavior.
+      - name: Check private libbox patches
+        run: mise run mobile:patches
 
       - name: Build combined Libbox and Mobilecore framework
         if: steps.frameworks.outputs.cache-hit != 'true'
         run: mise run ios:libbox
 
-      - name: Verify Go, Swift and unsigned simulator app
+      - name: Verify Swift and native framework and package simulator app
         run: mise run ios:verify
 
-      - name: Package simulator app
-        run: mise run ios:package
+      # The profile fixture drives the desktop TUI through tmux.
+      - name: Run native integration suites
+        run: |
+          brew install tmux
+          mise run ios:native -- "$RUNNER_TEMP/native-suite"
+
+      - name: Upload native suite results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sakamoto-ios-native-suite-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/native-suite/*.xcresult
+            ${{ runner.temp }}/native-suite/*.json
+          if-no-files-found: warn
+          retention-days: 14
 
       - name: Upload simulator app
         uses: actions/upload-artifact@v4

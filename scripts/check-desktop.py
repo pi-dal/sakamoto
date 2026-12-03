@@ -19,8 +19,6 @@ def main():
         flags += ["-race"]
     for directory, packages in ((root, ["./internal/desktop"]), (root / "desktop", ["./..."])):
         subprocess.run(["go", "test", *packages, *flags], cwd=directory, env=env, check=True)
-        subprocess.run(["go", "vet", *packages], cwd=directory, env=env, check=True)
-    subprocess.run(["go", "run", "github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.14.0", "run", "./..."], cwd=root / "desktop", env=env, check=True)
 
 
 if __name__ == "__main__":

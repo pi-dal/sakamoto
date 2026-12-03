@@ -127,6 +127,95 @@ final class NativePowerIntegrationTests: XCTestCase {
         attachment.name = "ios-native-memory-report"; attachment.lifetime = .keepAlways; add(attachment)
     }
 
+    /// Failure scenarios 19–20 in docs/mobile-stability-recovery.md. OS
+    /// pressure cannot be raised without root, so the test feeds the shared
+    /// responder/gate the transitions the provider's dispatch source emits.
+    func testMemoryWarningReleasesHeapAndPausesOnlyLearningEvidence() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let setup = LibboxSetupOptions()
+        setup.basePath = root.path
+        setup.workingPath = root.path
+        setup.tempPath = root.path
+        setup.commandServerListenPort = try freePort()
+        setup.commandServerSecret = UUID().uuidString
+        var error: NSError?
+        LibboxSetup(setup, &error)
+        if let error { throw error }
+        defer { try? AppServiceSetup.apply() }
+        let platform = ObservationTestPlatform()
+        let server = try XCTUnwrap(LibboxNewCommandServer(platform, platform, &error))
+        if let error { throw error }
+        defer { try? server.closeService(); server.close() }
+        try server.start()
+        let config = """
+        {"log":{"level":"warn"},"outbounds":[{"type":"direct","tag":"direct"},{"type":"direct","tag":"alternate"},{"type":"selector","tag":"MainProxy","outbounds":["direct","alternate"]}],"route":{"final":"MainProxy"},"experimental":{"clash_api":{"default_mode":"rule"}}}
+        """
+        try server.startOrReloadService(config, options: LibboxOverrideOptions())
+        let instance = server.runningInstanceID()
+        var settings = ExperimentSettings(); settings.mode = .auto; settings.threshold = 3
+        // Learning resolves its proxy from the generated rule shape.
+        let learningContent = #"{"outbounds":[{"type":"direct","tag":"direct"},{"type":"selector","tag":"MainProxy","outbounds":["direct"]}],"route":{"final":"direct","rules":[{"rule_set":["rs-proxy"],"outbound":"MainProxy","action":"route"}]}}"#
+        let runner = try ProviderExperimentRunner(profileID: UUID().uuidString, settings: settings, content: learningContent, root: root) { _ in }
+        defer { runner.stop() }
+        runner.start()
+        try await eventually { runner.connected && runner.evidenceAttached && !runner.groups.isEmpty }
+        var evidence: [[String: Any]] = [["stage": "running", "evidence_attached": true, "core_instance": instance]]
+
+        let responder = MemoryPressureResponder()
+        var gate = MemoryPressureGate()
+        let warning = responder.action(for: .warning)
+        XCTAssertTrue(warning.releaseMemory)
+        let before = TunnelRuntimeEvidence.memoryBytes() ?? 0
+        MobilecoreReleaseMemory()
+        let after = TunnelRuntimeEvidence.memoryBytes() ?? 0
+        XCTAssertTrue(gate.accept(warning))
+        runner.setMemoryPressure(gate.elevated)
+        try await eventually { runner.connected && !runner.evidenceAttached && !runner.groups.isEmpty }
+        XCTAssertEqual(server.runningInstanceID(), instance)
+        evidence.append(["stage": "warning", "released": true, "footprint_before": before, "footprint_after": after,
+                         "evidence_attached": false, "same_core": true])
+
+        // Fallback still observes selection changes while evidence is paused.
+        let control = try XCTUnwrap(LibboxNewStandaloneCommandClient())
+        try control.selectOutbound("MainProxy", outboundTag: "alternate")
+        try await eventually { runner.groups.first { $0.tag == "MainProxy" }?.selected == "alternate" }
+        // The swap leaves the runner attached. (Attachment fencing itself is
+        // not provoked here: a client-side disconnect sends no late callback.)
+        try await Task.sleep(nanoseconds: 1_000_000_000)
+        XCTAssertTrue(runner.connected)
+        evidence.append(["stage": "paused_fallback", "selection_observed": "alternate", "connected_after_swap": runner.connected])
+
+        let repeated = responder.action(for: .warning)
+        let critical = responder.action(for: .critical)
+        XCTAssertFalse(repeated.releaseMemory, "Repeated warnings must not release again within 30 seconds")
+        XCTAssertFalse(critical.releaseMemory, "Critical release belongs to the native protection")
+        let normal = responder.action(for: .normal)
+        XCTAssertTrue(gate.accept(normal))
+        XCTAssertFalse(gate.accept(critical), "A late critical transition must not re-pause after normal")
+        XCTAssertFalse(gate.elevated)
+        runner.setMemoryPressure(gate.elevated)
+        try await eventually { runner.connected && runner.evidenceAttached }
+        XCTAssertEqual(server.runningInstanceID(), instance)
+        evidence.append(["stage": "normal", "evidence_attached": true, "same_core": true,
+                         "repeat_release": repeated.releaseMemory, "critical_release": critical.releaseMemory, "stale_accepted": false])
+        runner.stop()
+
+        let paused = try ProviderExperimentRunner(profileID: UUID().uuidString, settings: settings, content: learningContent, root: root, memoryPressure: true) { _ in }
+        paused.start()
+        try await eventually { paused.connected && !paused.evidenceAttached && !paused.groups.isEmpty }
+        paused.stop()
+        paused.setMemoryPressure(false)
+        try await Task.sleep(nanoseconds: 500_000_000)
+        XCTAssertFalse(paused.connected, "Stop must win over a later pressure change")
+        XCTAssertEqual(server.runningInstanceID(), instance)
+        evidence.append(["stage": "created_under_pressure", "evidence_attached": false, "stop_wins": !paused.connected])
+
+        let attachment = XCTAttachment(data: try JSONSerialization.data(withJSONObject: evidence, options: [.prettyPrinted, .sortedKeys]), uniformTypeIdentifier: "public.json")
+        attachment.name = "ios-memory-pressure-response"; attachment.lifetime = .keepAlways; add(attachment)
+    }
+
     private func freePort() throws -> Int32 {
         let descriptor = socket(AF_INET, SOCK_STREAM, 0)
         guard descriptor >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }

@@ -2,7 +2,6 @@ package gen
 
 import (
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"os"
@@ -48,7 +47,7 @@ func normalizePolicyMatch(raw string) (string, string, error) {
 }
 
 // buildRules resolves all direct overrides BEFORE compiling SRS so DNS and route sets agree.
-func buildRules(p *parsedConf, rulesDir string, hc *http.Client, ts tailscaleInfo) ([]map[string]any, error) {
+func buildRules(p *parsedConf, rulesDir, geoIPCacheDir string, hc *http.Client, ts tailscaleInfo) ([]map[string]any, error) {
 	// 0) Add skip-proxy domains and prefixes to direct before compiling SRS.
 	for _, it := range splitCSV(p.general["skip-proxy"]) {
 		switch {
@@ -190,33 +189,8 @@ func buildRules(p *parsedConf, rulesDir string, hc *http.Client, ts tailscaleInf
 		}
 		seenCountry[cc] = tgt
 		srsPath := filepath.Join(rulesDir, "geoip-"+strings.ToLower(cc)+".srs")
-		if _, err := os.Stat(srsPath); os.IsNotExist(err) {
-			address := fmt.Sprintf("https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geoip/%s.srs", strings.ToLower(cc))
-			resp, err := hc.Get(address)
-			if err != nil {
-				return nil, fmt.Errorf("download geoip-%s: %w", cc, err)
-			}
-			if resp.StatusCode != http.StatusOK {
-				_ = resp.Body.Close()
-				return nil, fmt.Errorf("download geoip-%s: HTTP %d", cc, resp.StatusCode)
-			}
-			data, readErr := io.ReadAll(io.LimitReader(resp.Body, maxConfBytes+1))
-			closeErr := resp.Body.Close()
-			if readErr != nil {
-				return nil, fmt.Errorf("read geoip-%s: %w", cc, readErr)
-			}
-			if closeErr != nil {
-				return nil, fmt.Errorf("close geoip-%s stream: %w", cc, closeErr)
-			}
-			if len(data) > maxConfBytes {
-				return nil, fmt.Errorf("geoip-%s file exceeds the size limit", cc)
-			}
-			if err := os.WriteFile(srsPath, data, 0600); err != nil {
-				return nil, fmt.Errorf("save geoip-%s: %w", cc, err)
-			}
-			reportf("  geoip-%s.srs downloaded\n", strings.ToLower(cc))
-		} else if err != nil {
-			return nil, fmt.Errorf("read geoip-%s cache: %w", cc, err)
+		if err := obtainGeoIP(hc, cc, srsPath, geoIPCacheDir); err != nil {
+			return nil, err
 		}
 		srsEntries = append(srsEntries, map[string]any{
 			"type": "local", "tag": "geoip-" + strings.ToLower(cc),

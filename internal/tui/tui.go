@@ -481,6 +481,14 @@ func (m *model) settingsRows(c *config.Config) []cfgRow {
 		{label: "S3 region", value: func() string { return c.S3.Region }, edit: func(s string) error { c.S3.Region = s; return nil }},
 		{label: "S3 bucket", value: func() string { return c.S3.Bucket }, edit: func(s string) error { c.S3.Bucket = s; return nil }},
 		{label: "S3 prefix", value: func() string { return c.S3.Prefix }, edit: func(s string) error { c.S3.Prefix = s; return nil }},
+		{label: "Share rule conf via S3", value: func() string { return on(c.S3.ConfIncluded()) }, toggle: func() {
+			if c.S3.ConfIncluded() {
+				off := false
+				c.S3.IncludeConf = &off
+			} else {
+				c.S3.IncludeConf = nil // unset means shared
+			}
+		}},
 		{label: "Subscriptions", value: func() string { return fmt.Sprint(len(c.Subscriptions)) }},
 		toggle("Automatic fallback", &c.FallbackEnabled),
 		{label: "Fallback chain", value: func() string { return strings.Join(c.Fallbacks["MainProxy"], " → ") }, edit: func(s string) error {

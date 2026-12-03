@@ -1,6 +1,6 @@
 # Shared local/CI toolchain. Android-specific SDK/JDK live in mise.android.toml.
 [tools]
-go = "1.27.1"
+go = "1.27.3"
 python = "3.14.0"
 "go:github.com/sagernet/gomobile/cmd/gomobile" = "v0.1.13"
 "go:github.com/sagernet/gomobile/cmd/gobind" = "v0.1.13"
@@ -33,9 +33,13 @@ tools.sing-box = "1.14.2"
 run = "go test ./cmd/... ./internal/... ./pkg/... ./tools/..."
 
 [tasks."go:check"]
-description = "Run Go tests, vet, lint and executable build"
+description = "Run shared behavior scenarios with race detection and build the CLI tools"
 tools.sing-box = "1.14.2"
-run = ["python3 scripts/check-english.py", "go test ./cmd/... ./internal/... ./pkg/... ./tools/...", "go vet ./cmd/... ./internal/... ./pkg/... ./tools/...", "go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.14.0 run ./cmd/... ./internal/... ./pkg/... ./tools/...", "go build ./cmd/sakamoto"]
+run = '''
+export SAKAMOTO_RECOVERY_ARTIFACT_DIR="$PWD/dist/recovery-e2e"
+export SAKAMOTO_MENUBAR_ARTIFACT_DIR="$PWD/dist/menubar-verification"
+go test -race -count=1 ./cmd/... ./internal/... ./pkg/... ./tools/... && go build ./cmd/...
+'''
 
 [tasks."go:recovery"]
 description = "Run isolated recovery fault scenarios and save local JSON receipts"
@@ -68,10 +72,19 @@ depends = ["gui:check", "gui:build"]
 run = "python scripts/run-desktop.py --demo --verify dist/menubar-verification"
 
 [tasks."ci:check"]
-description = "Validate Actions, shell scripts and repository text"
+description = "Validate packaging workflows, build scripts and compiler flags"
 tools.actionlint = "1.7.12"
 tools.shellcheck = "0.11.0"
-run = ["actionlint", "shellcheck android/scripts/*.sh ios/scripts/*.sh scripts/install-rescue.sh", "python3 scripts/test-mobile-go.py", "python3 scripts/check-english.py", "git diff --check"]
+run = ["actionlint", "shellcheck android/scripts/*.sh ios/scripts/*.sh scripts/install-rescue.sh", "python3 scripts/test-mobile-go.py"]
+
+[tasks."mobile:patches"]
+description = "Check the private libbox patches on disposable copies of the pinned modules"
+depends = ["mobile:tools"]
+run = [
+  "python3 scripts/test-libbox-patches.py",
+  "python3 scripts/test-libbox-network.py",
+  "python3 ios/scripts/test-libbox-profile.py",
+]
 
 [tasks."ios:libbox"]
 description = "Build upstream iOS/simulator Libbox framework"
@@ -84,10 +97,16 @@ depends = ["mobile:tools"]
 run = "ios/scripts/build-mobilecore.sh"
 
 [tasks."ios:verify"]
-description = "Verify Go, Swift and unsigned simulator app (frameworks must already exist)"
+description = "Verify Swift, native framework and unsigned simulator app"
+tools.xcodegen = "2.46.0"
+run = "ios/scripts/verify.sh"
+
+[tasks."ios:native"]
+description = "Run the native iOS integration suites, including the fixture-driven profile scenarios (needs ios/Frameworks and tmux)"
 tools.xcodegen = "2.46.0"
 tools.sing-box = "1.14.2"
-run = "ios/scripts/verify.sh"
+tools.uv = "0.13.9"
+run = "ios/scripts/run-native-suite.sh"
 
 [tasks."ios:inspect"]
 description = "Build and run isolated iOS 17 Debug simulator with SimAgentationPlus source tags"

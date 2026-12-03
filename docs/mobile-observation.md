@@ -40,10 +40,10 @@ Android Home collects state and network facts only while resumed. Saved group pa
 
 ## Verification
 
-The native Android instrumentation uses a synthetic direct-only core with no TUN or owner configuration. It switches the actual Data/Home tabs, checks disabled/fallback/learning monitoring, cancels recovery on a network event, exercises rapid stop/start and verifies action-client/core identity across observation changes. Its repeatable artifact is `cache/power-observation.json`:
+The native Android instrumentation uses a synthetic direct-only core with no TUN or owner configuration. It switches the actual Data/Home tabs, checks when status samples appear, exercises rapid stop/start and verifies mode control on the same running core. Its repeatable artifact is `cache/power-observation.json`:
 
 ```sh
-mise -E android exec -- android/gradlew -p android :app:assembleDebug :app:assembleDebugAndroidTest :app:testDebugUnitTest :app:lintDebug
+mise -E android exec -- android/gradlew -p android :app:assembleDebug :app:assembleDebugAndroidTest
 # Install both debug APKs in an isolated emulator first.
 adb -s "$SAKAMOTO_TEST_SERIAL" shell am instrument -w -e power true com.pidal.sakamoto.test/com.pidal.sakamoto.NativeBindingSmokeTest
 adb -s "$SAKAMOTO_TEST_SERIAL" shell run-as com.pidal.sakamoto cat cache/power-observation.json
@@ -52,8 +52,8 @@ adb -s "$SAKAMOTO_TEST_SERIAL" shell run-as com.pidal.sakamoto cat cache/power-o
 `NativePowerIntegrationTests` runs the real iOS libbox core and command bridge with DataModel consumers, tests visibility and foreground restoration, and forces a synthetic transport restart. It keeps a `power-observation` JSON attachment in the Xcode result bundle. The simulator fixture uses an authenticated loopback endpoint because simulator App Group paths exceed the Unix socket address limit; production uses the existing App Group socket. Run simulator tests with ad hoc signing so App Group access is available:
 
 ```sh
-xcodegen generate --spec ios/project.yml
-xcodebuild -project ios/Sakamoto.xcodeproj -scheme Sakamoto -destination "platform=iOS Simulator,id=$SAKAMOTO_TEST_SIMULATOR" CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- -only-testing:SakamotoAppTests test
+mise exec xcodegen@2.46.0 -- xcodegen generate --spec ios/project-native-tests.yml
+xcodebuild -project ios/SakamotoNativeTests.xcodeproj -scheme SakamotoNativeTests -destination "platform=iOS Simulator,id=$SAKAMOTO_TEST_SIMULATOR" CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- -only-testing:SakamotoNativeTests/NativePowerIntegrationTests test
 swift test --package-path ios
 ```
 

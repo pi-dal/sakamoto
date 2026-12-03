@@ -139,7 +139,7 @@ func (a *application) ready() error {
 	go a.observe()
 	if a.opts.Show || a.opts.VerifyDirectory != "" || a.tray == nil {
 		// Let AppKit attach the status item to its menu bar window before
-		// anchoring the first popover (normal clicks happen after this point).
+		// anchoring the first flyout (normal clicks happen after this point).
 		go func() {
 			time.Sleep(250 * time.Millisecond)
 			mygo.RunOnMain(a.show)
@@ -162,7 +162,7 @@ func (a *application) showWindow(settings bool) {
 		a.window.Invalidate()
 		return
 	}
-	// MyGo list state belongs to one content engine. A dismissed popover
+	// MyGo list state belongs to one content engine. A dismissed flyout
 	// creates a new engine when reopened, so it needs fresh scroll state.
 	a.panel.list = ui.ListState{}
 	a.panel.connectionList = ui.ListState{}
@@ -172,9 +172,11 @@ func (a *application) showWindow(settings bool) {
 	} else if a.tray == nil {
 		a.window = mygo.NewWindow(mygo.WindowOptions{Title: "Sakamoto", Width: PanelWidth, Height: PanelHeight, DisableResize: true, Content: ui.View(a.panel.View)})
 	} else {
+		// On macOS the standard flyout uses a focusable NSPanel. Let MyGo
+		// place it at the status item and manage outside-click dismissal.
 		a.window = mygo.NewFlyout(mygo.FlyoutOptions{
 			Tray: a.tray, Placement: mygo.PlacementBottom, Width: PanelWidth, Height: PanelHeight,
-			Focusable: true, Popover: runtime.GOOS == "darwin", Shadow: true, Content: ui.View(a.panel.View),
+			Focusable: true, Shadow: true, Content: ui.View(a.panel.View),
 		})
 	}
 	a.window.OnClosed(func() {

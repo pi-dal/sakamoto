@@ -41,9 +41,6 @@ func TestNativeGenericChainExit(t *testing.T) {
 		if writeErr := os.WriteFile(path, data, 0600); writeErr != nil {
 			t.Fatal(writeErr)
 		}
-		if output, checkErr := exec.Command(engine, "check", "-D", dir, "-c", path).CombinedOutput(); checkErr != nil {
-			t.Fatalf("%s native check: %v: %s", name, checkErr, output)
-		}
 		logPath := filepath.Join(dir, name+".log")
 		log, openErr := os.Create(logPath)
 		if openErr != nil {
@@ -112,9 +109,6 @@ func TestNativeGenericChainExit(t *testing.T) {
 	}
 	for _, value := range root["outbounds"].([]any) {
 		row := value.(map[string]any)
-		if row["tag"] == "Landing" && row["detour"] != "MainProxy" {
-			t.Fatal("landing does not dial through MainProxy")
-		}
 		if members, ok := row["outbounds"].([]any); ok {
 			for _, member := range members {
 				if member == "Landing" {

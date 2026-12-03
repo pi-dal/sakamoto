@@ -17,14 +17,13 @@ The Go parser was repaired locally for the quality pass. The tool's shell parser
 ## Key Issues (sorted by severity)
 
 - **`Run` (`internal/gen/gen.go:31`)**: Generation still has a maximum cyclomatic complexity of 62. Extract DNS assembly and config serialization into small typed functions next.
-- **`buildRules` (`internal/gen/rules.go:19`)**: Complexity 37 from bucket compilation, GeoIP download, and direct overrides. Split compilation and data acquisition when adding another rule source.
+- **`buildRules` (`internal/gen/rules.go:19`)**: Complexity from bucket compilation and direct overrides. GeoIP acquisition, validation and caching live in `internal/gen/geoip.go`.
 - **`View` (`internal/tui/view.go:149`)**: The rendering branch remains dense. Keep hitbox calculations co-located with their corresponding component renderer rather than adding more cases to `View`.
 
 ## Refactoring Plan
 
 1. Extract DNS server/routing construction from `internal/gen/gen.go:31` into a pure function with fixture tests.
-2. Split GeoIP download from SRS compilation in `internal/gen/rules.go:19` and add bounded HTTP mocks.
-3. Move TUI renderers in `internal/tui/view.go` into per-tab components when a new tab or modal is introduced.
+2. Move TUI renderers in `internal/tui/view.go` into per-tab components when a new tab or modal is introduced.
 
 ## Security Concerns
 

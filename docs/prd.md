@@ -137,7 +137,7 @@ Source sync uses the same `PREFIX/sources-v1.json` wire format on all three plat
 | Privacy | Credentials stay local; generated state, keys and logs are excluded from sync; the location CA key uses device-only Keychain storage |
 | Security | Owner-only sockets, single-watcher locking and rate limits; no key printing; no TLS-verification bypass |
 | Licensing | GPL-3.0-or-later code; separately attributed CC BY 2.0 portrait |
-| Quality | Shared Go tests, race checks, vet and pinned golangci-lint; native integration and E2E artifacts; terminal layout coverage at documented sizes |
+| Quality | Shared Go behavior scenarios with race detection; native integration and E2E artifacts; terminal layout coverage at documented sizes |
 | Builds | mise toolchains; arm64 and Intel CLI packaging; signature verification; trimpath/compiler size policy; macOS CGO preserved |
 | Claims | Document probe, DNS, location and boot-time connection limits alongside the feature |
 

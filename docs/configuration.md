@@ -57,7 +57,7 @@ The native API mode switch is a **rule condition**, not an automatic route rewri
 - **Global:** ordinary public traffic uses the selected proxy/chain exit before explicit DIRECT/GeoIP split rules; ordinary DNS uses a remote resolver detouring through the same exit. `experiment.mode` no longer decides the fallback while Global is selected.
 - **Direct:** ordinary public traffic goes directly before proxy/learned split rules; ordinary DNS uses the local resolver without the proxy chain **unless protected system DNS is explicitly enabled**, which keeps public DNS encrypted/proxied independently of traffic mode.
 
-All modes keep hosts/MagicDNS, private-address and TUN route exclusions, reject/ad rules and enabled STUN/QUIC blocking. Thus Global is not a claim that every packet is proxied, and Direct is not a bypass of safety/reject rules. Proxy/DoH hostname bootstrap still uses the local resolver; system DNS outside the TUN and browser-owned DoH are not controlled by this switch. Switching clears core DNS caches but affects new connections only; it does not close existing streams. Without configured mode persistence, the core starts in Rule after a restart.
+All modes keep hosts/MagicDNS, private-address and TUN route exclusions, reject/ad rules and enabled STUN/QUIC blocking. Thus Global is not a claim that every packet is proxied, and Direct is not a bypass of safety/reject rules. Proxy/DoH hostname bootstrap still uses the local resolver; system DNS outside the TUN and browser-owned DoH are not controlled by this switch. Switching clears core DNS caches but affects new connections only; it does not close existing streams. Newly generated profiles persist the selected traffic mode in the native cache. A fresh cache starts in Rule. After upgrading, regenerate, reconnect, and select the desired mode once.
 
 An older generated config with no `clash_mode` rules exposes only Rule. After upgrading the CLI, regenerate and validate the config, then perform **one planned TUN reconnect** to load the rules. Thereafter switching modes through the API does not require another TUN restart. A CLI update alone cannot alter the routing of a core already running an old config.
 
@@ -79,7 +79,7 @@ policy:
 
 A plain hostname is an exact domain match. `*.example.com` matches the suffix; `keyword:` matches a domain keyword; `cidr:` matches an IP range. An `http(s)` URL is accepted for convenience, but only its hostname is routable by the TUN—URL paths such as `/login` are not distinguished. In the TUI, `proxy`, `direct`, and `reject` are selectable options; the match is an editable field.
 
-User rules are merged before generation and survive refreshing or replacing the imported `.conf`. `reject` has priority over routing, and `direct` has priority over `proxy` when the same match appears in both. Explicit private/Tailscale exclusions remain direct. Global and Direct modes still take precedence over ordinary public split routing, so these rules are primarily for Rule mode.
+User rules are merged before generation and survive refreshing or replacing the imported `.conf`. `reject` has priority over routing. User overrides precede imported split rules, with direct overrides first. Within the imported public DIRECT and PROXY rules, the first match wins. Explicit private/Tailscale exclusions remain direct. Global and Direct modes still take precedence over ordinary public split routing, so these rules are primarily for Rule mode.
 
 ## Native protected system DNS
 
@@ -87,7 +87,7 @@ Optional `dns_guard.enabled` uses a sing-box loopback DNS inbound and a root-sup
 
 ## Experimental unmatched-domain policy
 
-In Settings, click the **Unmatched policy** switch (or press Enter) to cycle **off → on → auto → off**. `off` sends unmatched traffic direct; `on` sends it through the configured proxy exit. Explicit DIRECT/PROXY/REJECT, private-network and Tailscale rules retain their normal priority. `auto` starts with unmatched traffic direct.
+In Settings, click the **Unmatched policy** switch (or press Enter) to cycle **off → on → auto → off**. `off` preserves the source FINAL action (direct when absent). `on` sends unmatched traffic through the configured proxy exit. Explicit DIRECT/PROXY/REJECT, private-network and Tailscale rules retain their normal priority. `auto` preserves the source fallback and learns from eligible direct connections.
 
 On desktop, an observed unmatched direct TCP dial timeout, refusal, reset or unreachable-network error starts a bounded comparison for HTTP(S) origins on ports 80/443. The watcher checks the same origin through the actual direct and chained proxy exits. If direct recovers or the proxy does not return an acceptable response, it saves nothing. The **Direct failure threshold** (1–20, default 3) counts the original failure plus active direct confirmations, so users do not have to manually retry a broken website three times. Independent passive failures still require at least 10 seconds between counts within 30 minutes; a successful direct response resets their count. A fresh successful proxy health test remains required.
 

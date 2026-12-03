@@ -40,6 +40,7 @@ type Options struct {
 	Quiet             bool                                                // suppress stdout so generation does not disrupt the TUI
 	OmitLearningProbe bool                                                // mobile providers own their observation and rule lifecycle
 	HTTPClient        *http.Client                                        // optional platform-specific fetching policy
+	GeoIPCacheDir     string                                              // optional persistent GeoIP cache (mobile; OutDir is temporary)
 	LookupProxyIPs    func(context.Context, string) ([]netip.Addr, error) // injectable bounded DNS lookup
 }
 
@@ -125,7 +126,7 @@ func Run(o Options) error {
 	if cfg.TailscaleOptimize {
 		ts = detectTailscale()
 	}
-	srsEntries, err := buildRules(p, rulesDir, hc, ts)
+	srsEntries, err := buildRules(p, rulesDir, o.GeoIPCacheDir, hc, ts)
 	if err != nil {
 		return err
 	}

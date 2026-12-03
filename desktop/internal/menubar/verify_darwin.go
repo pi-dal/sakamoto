@@ -31,6 +31,18 @@ func (a *application) verify() {
 		}
 		mygo.App.Quit()
 	}()
+	var trayIsPanel bool
+	mygo.RunOnMain(func() {
+		if a.window != nil {
+			win := objc.ID(a.window.NativeHandle())
+			trayIsPanel = win.Send(objc.RegisterName("isKindOfClass:"), objc.GetClass("MyGoFlyout")) != 0
+		}
+	})
+	receipt["trayUsesNSPanel"] = trayIsPanel
+	if !trayIsPanel {
+		receipt["error"] = "Expected MyGo's NSPanel flyout for the tray"
+		return
+	}
 	pointer, err := a.verifySettingsClick()
 	receipt["appKitSettingsPointer"] = pointer
 	if err != nil {
@@ -95,7 +107,7 @@ func (a *application) verify() {
 			// Screen capture can be unavailable in a locked/remote session.
 			// Preserve its failure and clearly identify a content-only snapshot.
 			receipt["systemCaptureError"] = string(output)
-			receipt["captureMethod"] = "mygo-content-snapshot; composited over theme background; excludes system popover material"
+			receipt["captureMethod"] = "mygo-content-snapshot; composited over theme background"
 			var window *mygo.Window
 			mygo.RunOnMain(func() { window = a.window })
 			raw, snapshotErr := window.CapturePage()

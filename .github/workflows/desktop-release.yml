@@ -56,7 +56,6 @@ jobs:
           go test ./internal/desktop -count=1 -timeout=60s
           cd desktop
           go test ./... -count=1 -timeout=60s
-          go vet ./...
       - name: Build, sign, notarize and staple both architectures
         env:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}

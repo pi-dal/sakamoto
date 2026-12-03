@@ -93,6 +93,7 @@ func configurationFromConfig(c *config.Config) Configuration {
 			field("Cloud sync", "s3_region", "S3 region", ConfigText, c.S3.Region),
 			field("Cloud sync", "s3_bucket", "S3 bucket", ConfigText, c.S3.Bucket),
 			field("Cloud sync", "s3_prefix", "S3 prefix", ConfigText, c.S3.Prefix),
+			field("Cloud sync", "s3_include_conf", "Share rule conf via S3", ConfigBool, boolValue(c.S3.ConfIncluded())),
 			field("Fallback", "fallback_enabled", "Automatic fallback", ConfigBool, boolValue(c.FallbackEnabled)),
 			field("Fallback", "fallback_chain", "Fallback chain", ConfigText, strings.Join(c.Fallbacks["MainProxy"], ", ")),
 		},
@@ -386,6 +387,15 @@ func applyConfigurationField(cfg *config.Config, key, value string) error {
 			return err
 		}
 		cfg.S3.Enabled = v
+	case "s3_include_conf":
+		v, err := boolValue()
+		if err != nil {
+			return err
+		}
+		cfg.S3.IncludeConf = nil // unset means shared
+		if !v {
+			cfg.S3.IncludeConf = &v
+		}
 	case "s3_endpoint":
 		cfg.S3.Endpoint = value
 	case "s3_region":

@@ -175,9 +175,7 @@ snapshot from `~/.config/sakamoto` directly into private app storage:
 mise -E android exec -- python3 android/scripts/sync-host.py DEVICE_SERIAL
 ```
 
-It validates the adapted sing-box config and verifies every file SHA-256,
-retains a private rollback copy, and refuses to replace divergent device
-sources/config. The local-only helper uses existing PyYAML and `sing-box`;
+The helper validates the adapted configuration and transfers a ZIP into the debug app’s private cache. The app verifies its SHA-256, checks that the current manifest still matches the one read at the start of sync, then uses the normal package importer to install the new revision. Disconnect the VPN before syncing. A partial transfer leaves the previous revision active. The helper uses PyYAML, the project Go toolchain and `sing-box`. Both export formats and USB sync compile a private copy of the selected sources. Generation can fetch configured subscriptions and remote rule sets. Keep routing edits in the source configuration so future exports include them.
 USB `run-as` does not apply to a non-debuggable release. Its `--export` mode
 creates the private ZIP for the official client's system file picker; neither
 path provides automatic cloud sync of generated tunnel state. No host API secret is copied.
@@ -193,7 +191,7 @@ mise -E android run android:checksum
 # AAR already built:
 mise -E android run android:verify
 
-# Official signature required; release tests + lint + universal/ABI APKs:
+# Official signature required; release lint + signed universal/ABI APK verification:
 mise -E android run android:release
 ```
 

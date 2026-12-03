@@ -23,6 +23,7 @@ let package = Package(
     targets: [
         // Vocabulary, wire models and protocol boundaries. Foundation only.
         .target(name: "SakamotoKit"),
+        .testTarget(name: "SakamotoKitTests", dependencies: ["SakamotoKit"]),
         // NetworkExtension-backed TunnelControlling implementation. Compiles
         // against the macOS/iOS SDK without signing; runtime behavior needs
         // an entitlement-bearing app target (not created yet).

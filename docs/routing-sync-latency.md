@@ -1,6 +1,6 @@
 # Routing, source sync and latency checks
 
-Proxy server IPs are automatically excluded from desktop and mobile TUN routes. Generation collects every outbound `server`, including subscriptions and SOCKS exits. Literal IPv4/IPv6 addresses become `/32` or `/128` routes and are deduplicated against existing exclusions. Generation also resolves hostnames in both address families with at most four simultaneous lookups and a three-second total budget. Failed lookups are reported and literal routes remain. Resolved routes are a DNS snapshot: regenerate after endpoint addresses change. Mobile node IP edits update exclusions before saving or applying, without requiring regeneration.
+Generation uses outbound interface binding and preserves the explicit TUN exclusions in the source. Node IPs no longer become system-wide route exceptions. Regenerate older profiles from their original sources and apply them to remove stale node address exceptions. A manually imported core JSON retains its explicit exclusions and needs review.
 
 Generated local rule-set paths use `rules/<name>.srs`. Move `config.json` together with its `rules` folder, and run the core with `-D /absolute/runtime/directory`. Setup, import, migration and validation use the same directory contract.
 
@@ -42,7 +42,7 @@ Homebrew normally links the formula automatically. `sakamoto link --check` compa
 | # | Issue | Implementation / remaining verification |
 |---|---|---|
 | 1 | Whole sidecar crosses machines | Source bundle uses an explicit whitelist. Shared nodes, policy, subscriptions, conf and automatic-group exclusions travel; machine paths, API/endpoint identities and cloud credentials stay local. |
-| 2 | Proxy endpoint enters TUN | Generation collects outbound IPs and bounded-resolves domains; mobile IP edits also repair exclusions. DNS snapshots need regeneration after address changes. |
+| 2 | Proxy endpoint enters TUN | Core sockets use interface binding. Verify endpoint connectivity and shared-IP capture during a network handoff on the device. |
 | 3 | URL-test timing | Native RPC is asynchronous, and seven members share one ten-worker batch. Watcher now waits for the native measurement budget and retains selection on acknowledgement failure. Live JP Lite checks succeeded; the cause of prior intermittent timeouts remains unverified. |
 | 4 | Old Homebrew command | Read-only `link --check`, backed-up `link` repair and automatic repair in Homebrew setup. Host link was already current; sandbox repairs cover stale/missing/file cases. |
 | 5 | Android S3 not configured | Client support exists. Provider endpoint, region, private bucket/prefix and scoped credentials are still needed for live activation. |

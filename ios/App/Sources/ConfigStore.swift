@@ -1068,18 +1068,20 @@ final class ConfigStore: ObservableObject {
     /// Commit validated nodes and subscription metadata. Generation fetches
     /// and decodes subscription bodies on this device.
     func commitNodesSources(_ book: NodesSourcesBook, profile: TunnelProfile? = nil, clearingOverride: String? = nil) throws {
-        guard nodesSources.nodesText != book.nodesText ||
-              nodesSources.subscriptions.map({ [$0.name, $0.url, $0.format] }) != book.subscriptions.map({ [$0.name, $0.url, $0.format] }) else { return }
+        let normalizedNodes = NodeFileImport.merging(book.nodes, into: NodesSourcesBook()).nodes
+        let normalizedBook = NodesSourcesBook(nodes: normalizedNodes, subscriptions: book.subscriptions)
+        guard nodesSources.nodesText != normalizedBook.nodesText ||
+              nodesSources.subscriptions.map({ [$0.name, $0.url, $0.format] }) != normalizedBook.subscriptions.map({ [$0.name, $0.url, $0.format] }) else { return }
         var candidate = profile ?? selectedProfile ?? TunnelProfile(name: "Imported sources", config: "")
         if let clearingOverride { try clearNodeOverride(clearingOverride, in: &candidate) }
         var bundle = try AutomaticGroupSources.updating(sourceBundle, edits: candidate.proxyGroups ?? [], content: candidate.config, overrides: candidate.nodeOverrides ?? [:])
         let encoder = JSONEncoder(); encoder.outputFormatting = .sortedKeys
-        if nodesSources.nodesText != book.nodesText { bundle.files["nodes.txt"] = book.nodesText }
-        let subscriptions = book.subscriptions.map { SyncSubscription(name: $0.name, url: $0.url, format: $0.format) }
+        if nodesSources.nodesText != normalizedBook.nodesText { bundle.files["nodes.txt"] = normalizedBook.nodesText }
+        let subscriptions = normalizedBook.subscriptions.map { SyncSubscription(name: $0.name, url: $0.url, format: $0.format) }
         bundle.files["subscriptions.json"] = String(decoding: try encoder.encode(subscriptions), as: UTF8.self)
         try publishSources(bundle, profile: candidate)
-        nodesSources = book
-        saveDraft(try? book.encoded(), key: Self.nodesSourcesKey)
+        nodesSources = normalizedBook
+        saveDraft(try? normalizedBook.encoded(), key: Self.nodesSourcesKey)
     }
 
     /// Replace the last-known-good import. Call ONLY after

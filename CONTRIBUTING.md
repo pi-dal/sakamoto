@@ -51,18 +51,20 @@ See the [desktop guide](desktop/README.md) for platform dependencies, external-c
 
 ## Verification
 
+Keep a test when its failure would identify a wrong user outcome, a broken logic rule or an unusable release artifact. For example, saving a routing edit must leave the active tunnel alone until Apply, and every APK variant must carry the expected native libraries and signer.
+
 Run the checks appropriate to your change:
 
 ```sh
-mise run ci:check       # workflows, shell scripts, build-policy checks, English-only text, diff whitespace
-mise run go:check       # shared Go tests, vet, pinned golangci-lint and executable build
-mise run go:recovery    # isolated recovery faults with JSON receipts
+mise run ci:check       # release workflows, build scripts and mobile compiler policy
+mise run go:check       # shared behavior scenarios with race detection, CLI build
+mise run go:recovery    # focused rerun of recovery faults with JSON receipts
 mise run gui:check      # isolated desktop workflows, screenshots and JSON receipts
 ```
 
-These are the tasks used by [Go and desktop CI](.github/workflows/ci.yml). `go:check` pins golangci-lint v2.14.0. Recovery artifacts live under `dist/recovery-e2e/`; desktop artifacts live under `dist/menubar-verification/`. Use isolated workflows for verification rather than changing a live VPN.
+[Go and desktop CI](.github/workflows/ci.yml) runs the shared suite once on macOS and exercises the desktop views on each supported platform. Recovery artifacts live under `dist/recovery-e2e/`; desktop artifacts live under `dist/menubar-verification/`. Use isolated workflows for verification rather than changing a live VPN.
 
-The [code quality review](docs/code-quality.md) records a historical analysis and refactoring plan. Its `fuck-u-code` scores are advisory: the shell parser may fall back to regex, and a score is not evidence of correctness. Current test and linter output determine the state of a new change.
+The [code quality review](docs/code-quality.md) records a historical analysis and refactoring plan. Its `fuck-u-code` scores are advisory: the shell parser may fall back to regex, and a score is not evidence of correctness. Use the behavior and packaging checks above to verify a change.
 
 ## Packaging and mobile development
 

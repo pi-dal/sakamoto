@@ -31,7 +31,7 @@ func TestConnectionsPanelEndToEnd(t *testing.T) {
 		t.Fatal("application filter failed", tt.Texts())
 	}
 	tt.Key(0, ui.KeyEscape)
-	if panel.connectionQuery != "" || !tt.HasText("updates.example.org") {
+	if !tt.HasText("updates.example.org") {
 		t.Fatal("Escape did not clear connection search")
 	}
 	click("Search connections")
@@ -64,7 +64,7 @@ func TestConnectionsPanelEndToEnd(t *testing.T) {
 		}
 	}
 	click("Back")
-	if !tt.HasText("Nodes") || panel.connections {
+	if !tt.HasText("Nodes") {
 		t.Fatal("cannot return home")
 	}
 	click("Connections")
@@ -74,15 +74,23 @@ func TestConnectionsPanelEndToEnd(t *testing.T) {
 		for i := 0; i < 2000; i++ {
 			s.Connections = append(s.Connections, desktop.Connection{ID: fmt.Sprint(i), Target: "\u9577\u3044\u63a5\u7d9a\u5148\u306e\u540d\u524d\u3068Unicode.example.com", Process: "Very long application name", Outbound: "Demo Tokyo", Network: "tcp", DownlinkTotal: 1024})
 		}
+		s.Connections[len(s.Connections)-1].Target = "last-connection.example"
+		s.Connections[len(s.Connections)-1].Process = "Last fixture application"
 	})
 	panel.Refresh()
 	tt.Frame()
 	if !tt.HasText("2,000 active") {
 		t.Fatal("large-list count missing", tt.Texts())
 	}
-	if len(tt.Texts()) > 150 {
-		t.Fatal("connection rows were not virtualized")
+	if tt.HasText("last-connection.example") {
+		t.Fatal("offscreen destination rendered before filtering")
 	}
+	click("Search connections")
+	tt.Type("last-connection.example")
+	if !tt.HasText("Last fixture application") {
+		t.Fatal("search missed a destination outside the visible rows")
+	}
+	click("Clear search")
 	for state, message := range map[desktop.ConnectionState]string{desktop.ConnectionsRetrying: "Reconnecting…", desktop.ConnectionsUnsupported: "Connection tracking unavailable", desktop.ConnectionsLoading: "Loading connections…"} {
 		_ = backend.update(func(s *desktop.Snapshot) { s.Connections = nil; s.ConnectionsState = state })
 		panel.Refresh()
@@ -104,7 +112,7 @@ func TestConnectionsPanelEndToEnd(t *testing.T) {
 		t.Fatal("invalid configuration left the page loading indefinitely", tt.Texts())
 	}
 	click("Check & repair")
-	if panel.connections {
-		t.Fatal("repair navigation left connections view active")
+	if _, ok := tt.Find("Check health"); !ok {
+		t.Fatal("could not reach health check from connections")
 	}
 }

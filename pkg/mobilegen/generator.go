@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 
 	"github.com/pi-dal/sakamoto/internal/config"
 	"github.com/pi-dal/sakamoto/internal/gen"
@@ -60,9 +61,10 @@ func decodeSources(bundleJSON string) (sourcesync.Bundle, error) {
 	if err := check.Validate(); err != nil {
 		return sourcesync.Bundle{}, err
 	}
-	// Validate includes as a closed graph before allowing the host parser to
-	// open anything. Prefixing keeps the original relative topology while
-	// using the shared S3 bundle's dependency/traversal checks.
+	// Prefixing keeps the original relative topology while using the shared
+	// S3 bundle's dependency/traversal checks. The validator follows only the
+	// selected main configuration, so unrelated draft .conf files cannot block
+	// generation.
 	for name, body := range bundle.Files {
 		if strings.HasSuffix(strings.ToLower(name), ".conf") {
 			refs, err := icloud.LocalRuleIncludes([]byte(body))
@@ -95,6 +97,26 @@ func decodeSources(bundleJSON string) (sourcesync.Bundle, error) {
 		}
 	}
 	return bundle, nil
+}
+
+var geoIPCache struct {
+	sync.Mutex
+	path string
+}
+
+// SetGeoIPCacheDirectory keeps downloaded GeoIP rule sets between
+// generations. Each generation otherwise works in a fresh temporary directory
+// and needs GitHub to be reachable. An empty path disables the cache.
+func SetGeoIPCacheDirectory(path string) {
+	geoIPCache.Lock()
+	geoIPCache.path = path
+	geoIPCache.Unlock()
+}
+
+func geoIPCacheDirectory() string {
+	geoIPCache.Lock()
+	defer geoIPCache.Unlock()
+	return geoIPCache.path
 }
 
 // GenerateProfileJSON compiles a content-only snapshot in a private temporary
@@ -206,7 +228,7 @@ func GenerateProfileWithFetcherJSON(bundleJSON, settingsJSON string, fetcher Sou
 	cfg.NodesFile = filepath.Join(work, "sources", "nodes.txt")
 	out := filepath.Join(work, "runtime")
 	var sourceFinal string
-	if err := gen.Run(gen.Options{ProfileSRNodes: settings.HostGeneration.Nodes, SourceFinal: &sourceFinal, MobileProvider: true, RegionalPreflight: settings.RegionalDNS, ConfPath: cfg.ConfPath, NodesFile: cfg.NodesFile, Cfg: cfg, OutDir: out, Quiet: true, OmitLearningProbe: true, HTTPClient: sourceClient(fetcher)}); err != nil {
+	if err := gen.Run(gen.Options{ProfileSRNodes: settings.HostGeneration.Nodes, SourceFinal: &sourceFinal, MobileProvider: true, RegionalPreflight: settings.RegionalDNS, ConfPath: cfg.ConfPath, NodesFile: cfg.NodesFile, Cfg: cfg, OutDir: out, Quiet: true, OmitLearningProbe: true, HTTPClient: sourceClient(fetcher), GeoIPCacheDir: geoIPCacheDirectory()}); err != nil {
 		return "", fmt.Errorf("generation failed: %s", sanitizeGenerationError(err))
 	}
 	raw, err := os.ReadFile(filepath.Join(out, "config.json"))

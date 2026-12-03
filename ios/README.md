@@ -543,7 +543,7 @@ deliberately has NO iCloud entitlements: sync is an app-process feature.
 | `Extension/` | Tunnel-target sources: `SakamotoPacketTunnelProvider`, `ExtensionPlatformInterface`, `ExtensionSupport` (all carry upstream GPLv3 headers) |
 | `Sources/SakamotoKit/` | SwiftPM vocabulary (`Vocabulary`, `TailscaleVocabulary`, `DataVocabulary`, `SettingsSemantics`, `TailscaleEndpointProvisioning`), IPC codec, `TunnelStartOptions`, `CoreCommanding` protocol, iCloud sync core (`ICloudSyncVocabulary/Filesystem/Store`) |
 | `Sources/SakamotoNE/` | `NETunnelController` (NEVPNManager / provider messages) |
-| `Tests/SakamotoKitTests/` | contract alignment + IPC codec + Data folding + Settings merges + Tailscale vocabulary/injection/provisioning tests |
+| `Tests/SakamotoKitTests/` | monitoring demand, recovery result windows and probe backoff policy |
 | `contract/vocabulary.json` | golden generated from Go |
 | `scripts/build-libbox.sh` | reproducible Libbox.xcframework build (see notes below) |
 | `scripts/build-mobilecore.sh` | compatibility alias for the combined bind |
@@ -574,7 +574,7 @@ CI caches Go modules and generated native frameworks (keyed by Xcode build
 and project inputs), then runs the same `mise run ios:verify` task as local
 development. There is no separate Homebrew XcodeGen installation.
 
-The workflow verifies Go tests, Swift tests, framework bundle layout, and an
+The workflow verifies Swift policy tests, framework bundle layout, and an
 unsigned simulator build. It does not claim a signed device build: that still
 requires a real Apple Team, provisioning, NetworkExtension capability, and
 iCloud entitlements.

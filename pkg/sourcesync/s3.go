@@ -24,7 +24,44 @@ type Settings struct {
 	Region   string `json:"region" yaml:"region"`
 	Bucket   string `json:"bucket" yaml:"bucket"`
 	Prefix   string `json:"prefix" yaml:"prefix"`
+	// IncludeConf controls whether this device shares its rule conf. Unset
+	// keeps the original behavior (shared). When false, conf files are
+	// device-local: never uploaded or adopted, while confs other devices
+	// published stay untouched in the bucket.
+	IncludeConf *bool `json:"include_conf,omitempty" yaml:"include_conf,omitempty"`
 }
+
+// ConfIncluded reports whether this device shares its rule conf.
+func (s Settings) ConfIncluded() bool { return s.IncludeConf == nil || *s.IncludeConf }
+
+// withConf returns b with its conf files and main conf replaced by from's.
+func withConf(b, from Bundle) Bundle {
+	out := Bundle{Version: b.Version, MainConf: from.MainConf, Files: map[string]string{}}
+	for name, content := range b.Files {
+		if !strings.HasPrefix(name, "conf/") {
+			out.Files[name] = content
+		}
+	}
+	for name, content := range from.Files {
+		if strings.HasPrefix(name, "conf/") {
+			out.Files[name] = content
+		}
+	}
+	return out
+}
+
+// withoutConfBaseline drops conf hashes so a device that later opts in
+// starts without a shared baseline: differing copies become a conflict.
+func withoutConfBaseline(b Baseline) Baseline {
+	out := Baseline{Target: b.Target, Hashes: map[string]string{}}
+	for name, hash := range b.Hashes {
+		if !strings.HasPrefix(name, "conf/") {
+			out.Hashes[name] = hash
+		}
+	}
+	return out
+}
+
 type Credentials struct {
 	AccessKey    string `json:"access_key"`
 	SecretKey    string `json:"secret_key"`
@@ -201,11 +238,21 @@ func Sync(ctx context.Context, s Settings, c Credentials, local Bundle, base Bas
 			return Result{}, err
 		}
 	}
+	// Excluded conf: merge as if this device held the bucket's conf, so it is
+	// preserved for others, then hand the caller back its own conf so its
+	// adoption sees no conf change.
+	caller := local
+	if !s.ConfIncluded() {
+		local, base = withConf(local, remote), withoutConfBaseline(base)
+	}
 	merged, downloads, err := Merge(local, remote, base)
 	if err != nil {
 		return Result{}, err
 	}
 	result := Result{Bundle: merged, Baseline: baseline(merged, target), Downloads: downloads}
+	if !s.ConfIncluded() {
+		result.Bundle, result.Baseline = withConf(merged, caller), withoutConfBaseline(result.Baseline)
+	}
 	next, _ := json.Marshal(merged)
 	if len(next) > MaxBytes {
 		return Result{}, errors.New("encoded S3 source bundle exceeds 32 MiB")

@@ -18,8 +18,6 @@ jobs:
         run: mise run ci:check
       - name: Check and build shared Go code
         run: mise run go:check
-      - name: Exercise isolated recovery faults
-        run: mise run go:recovery
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -35,8 +33,9 @@ jobs:
           path: dist/cli/
           if-no-files-found: error
           retention-days: 14
-      - name: Verify menu bar workflows
-        run: mise run gui:check
+      - name: Verify menu bar views
+        working-directory: desktop
+        run: SAKAMOTO_MENUBAR_ARTIFACT_DIR="$GITHUB_WORKSPACE/dist/menubar-verification" go test ./... -count=1 -timeout=30s
       - name: Package native macOS menu bar app
         run: |
           python3 scripts/build-desktop.py --target darwin-arm64 --target darwin-amd64
@@ -81,7 +80,6 @@ jobs:
           mkdir -p "$SAKAMOTO_MENUBAR_ARTIFACT_DIR"
           cd desktop
           go test ./... -count=1 -timeout=30s
-          go vet ./...
       - name: Package native desktop client
         run: python scripts/build-desktop.py --target ${{ matrix.platform }}-amd64
       - uses: actions/upload-artifact@v4

@@ -218,11 +218,19 @@ final class ConfigModel: ObservableObject {
             if isNodeFile {
                 let nodes = try NodeFileImport.parse(data, validate: Self.validateNode)
                 let previous = store.nodesSources
+                let previousByIdentity = previous.nodes.reduce(into: [String: StagedNode]()) { result, node in
+                    result[NodeFileImport.identityKey(node)] = node
+                }
                 let merged = NodeFileImport.merging(nodes, into: previous)
-                let added = merged.nodes.count - previous.nodes.count
+                let added = nodes.filter { previousByIdentity[NodeFileImport.identityKey($0)] == nil }.count
+                let updated = nodes.filter {
+                    guard let old = previousByIdentity[NodeFileImport.identityKey($0)] else { return false }
+                    return old.rawLink != $0.rawLink
+                }.count
                 try store.commitNodesSources(merged)
-                let message = added == 0 ? "All node links are already present. Added 0 nodes."
-                    : "Imported \(added) node \(added == 1 ? "link" : "links"). Existing nodes and sources were kept."
+                let message = added == 0 && updated == 0
+                    ? "All node links are already present. Added 0 nodes."
+                    : "Imported \(added) new, updated \(updated) existing node links."
                 nodeImportResult = (store.selectedProfileID, message)
                 importError = nil
                 return

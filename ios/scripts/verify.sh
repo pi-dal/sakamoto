@@ -2,10 +2,7 @@
 #
 # Verification entry point for the sakamoto iOS integration.
 #
-#   1/4  Go:    gofmt clean + go test ./...        (state vocabulary, contract golden)
-#   2/4  iOS:   swift build                      (contract models, IPC codec, NE transport compile check)
-#   3/4  Framework: combined Libbox.xcframework present and stamped
-#   4/4  Xcode: xcodegen generate + unsigned simulator build of app + extension
+# Verify the Swift package, combined Libbox framework and unsigned simulator app.
 #
 # Exit codes: 0 = everything verified; 1 = at least one check failed.
 #
@@ -20,40 +17,13 @@ FAILED=0
 
 section() { echo; echo "=== $* ==="; }
 
-# --- 1/4 Go -------------------------------------------------------------------
+section "1/3 iOS package: observation and recovery policy"
 
-section "1/4 Go: gofmt + go test ./..."
-
-UNFORMATTED="$(cd "${REPO_ROOT}" && gofmt -l ./cmd ./internal ./pkg ./tools)"
-if [ -n "${UNFORMATTED}" ]; then
-    echo "gofmt needed on:"
-    echo "${UNFORMATTED}"
-    FAILED=1
-else
-    echo "gofmt: clean"
-fi
-
-if (cd "${REPO_ROOT}" && go test ./cmd/... ./internal/... ./pkg/... ./tools/...); then
-    echo "go test ./...: PASS"
-else
-    echo "go test ./...: FAIL"
+if ! (cd "${REPO_ROOT}/ios" && swift test); then
     FAILED=1
 fi
 
-# --- 2/4 iOS SwiftPM ----------------------------------------------------------
-
-section "2/4 iOS package: swift build (ios/)"
-
-if (cd "${REPO_ROOT}/ios" && swift build); then
-    echo "swift build: PASS"
-else
-    echo "swift build: FAIL"
-    FAILED=1
-fi
-
-# --- 3/4 Frameworks -----------------------------------------------------------
-
-section "3/4 Frameworks (built artifacts, git-ignored)"
+section "2/3 Frameworks (built artifacts, git-ignored)"
 
 NAME=Libbox
 {
@@ -94,33 +64,9 @@ EOF
     fi
 }
 
-# --- 4/4 Xcode ----------------------------------------------------------------
+section "3/3 package: unsigned simulator app"
 
-section "4/4 Xcode: xcodegen + unsigned simulator build"
-
-if command -v xcodegen >/dev/null 2>&1; then
-    (cd "${REPO_ROOT}/ios" && xcodegen generate) || FAILED=1
-else
-    echo "xcodegen not found (brew install xcodegen); skipping project generation"
-    FAILED=1
-fi
-
-if command -v xcodebuild >/dev/null 2>&1; then
-    XCODE_LOG="${REPO_ROOT}/ios/build/verify-xcodebuild.log"
-    mkdir -p "$(dirname "${XCODE_LOG}")"
-    if (cd "${REPO_ROOT}/ios" && xcodebuild -project Sakamoto.xcodeproj \
-        -scheme Sakamoto -destination 'generic/platform=iOS Simulator' \
-        -configuration Debug CODE_SIGNING_ALLOWED=NO build >"${XCODE_LOG}" 2>&1); then
-        echo "xcodebuild (unsigned simulator): PASS"
-        echo "NOTE: a signed device build additionally needs DEVELOPMENT_TEAM and"
-        echo "provisioned NetworkExtension capabilities — intentionally not attempted here."
-    else
-        echo "xcodebuild (unsigned simulator): FAIL"
-        tail -n 120 "${XCODE_LOG}"
-        FAILED=1
-    fi
-else
-    echo "xcodebuild not found; install Xcode"
+if ! bash "${REPO_ROOT}/ios/scripts/package.sh" simulator; then
     FAILED=1
 fi
 

@@ -31,6 +31,10 @@ func (a *application) verifySettingsClick() (map[string]bool, error) {
 	fixture := NewPanel(NewDemo(), Actions{Demo: true})
 	tester := ui.NewTester(fixture.View, PanelWidth, PanelHeight)
 	settings, _ := tester.Find("Settings")
+	connections, _ := tester.Find("Connections")
+	fixture.setConnections(true)
+	tester.Frame()
+	connectionsBack, _ := tester.Find("Back")
 	fixture.showPage("settings")
 	tester.Frame()
 	back, _ := tester.Find("Back")
@@ -40,10 +44,13 @@ func (a *application) verifySettingsClick() (map[string]bool, error) {
 		name          string
 		area          ui.Rect
 		settingsHost  bool
+		connections   bool
 		configuration bool
 		replaceWindow bool
 		shortcut      bool
 	}{
+		{name: "openConnectionsInPanel", area: connections, connections: true},
+		{name: "backFromConnections", area: connectionsBack},
 		{name: "openSettingsWindow", area: settings, settingsHost: true, replaceWindow: true},
 		{name: "editConfigurationInsideSettings", area: edit, settingsHost: true, configuration: true},
 		{name: "backFromConfiguration", area: back, settingsHost: true},
@@ -85,7 +92,7 @@ func (a *application) verifySettingsClick() (map[string]bool, error) {
 					str := objc.ID(objc.GetClass("NSString")).Send(objc.RegisterName("stringWithUTF8String:"), ",")
 					event = keyEvent(objc.GetClass("NSEvent"), objc.RegisterName("keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:"), kind, point{}, 1<<20, 0, number, 0, str, str, false, 0x2b)
 				} else {
-					// AppKit adds insets around a popover. Convert from the flipped content view.
+					// MyGo's content surface uses a flipped coordinate system.
 					loc := convertPoint(surface, objc.RegisterName("convertPoint:toView:"), point{float64(step.area.X + step.area.W/2), float64(step.area.Y + step.area.H/2)}, 0)
 					event = mouseEvent(objc.GetClass("NSEvent"), objc.RegisterName("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:"), kind, loc, 0, 0, number, 0, 0, 1, 1)
 				}
@@ -99,7 +106,8 @@ func (a *application) verifySettingsClick() (map[string]bool, error) {
 		for time.Now().Before(deadline) {
 			mygo.RunOnMain(func() {
 				receipt[step.name] = a.window != nil && a.window.IsVisible() &&
-					a.settingsHost == step.settingsHost && a.panel.configuration == step.configuration &&
+					a.settingsHost == step.settingsHost && a.panel.connections == step.connections &&
+					a.panel.configuration == step.configuration &&
 					a.panel.settings == (step.settingsHost && !step.configuration) &&
 					(previous != a.window) == step.replaceWindow
 			})

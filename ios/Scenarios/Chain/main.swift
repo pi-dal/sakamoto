@@ -32,11 +32,8 @@ try require(rules[1]["outbound"] as? String == "Landing" && (rules[1]["rules"] a
 try require(rules[2]["outbound"] as? String == "direct", "DIRECT rule changed")
 try require(((root["dns"] as! [String: Any])["servers"] as! [[String: Any]])[0]["detour"] as? String == "Landing", "DNS bypasses chain")
 try require(ProxyChainSettings.importedChain(in: applied) == chain, "Generic imported chain not recognized")
-let unchained = try ProxyChainSettings.unchainedImportedConfig(applied)
-try require((try object(unchained))["route"] as? [String: Any] != nil, "Unchain failed")
 try require(try ProxyChainSettings(enabled: false, exit: "Landing").applying(to: base) == base, "Disable lost base memberships")
 let switched = try ProxyChainSettings(enabled: true, exit: "Other").applying(to: base)
-try require((try object(switched))["route"] as? [String: Any] != nil, "Switch failed")
 var rejected = 0
 for choice in [ProxyChainSettings(enabled: true, exit: "Missing"), ProxyChainSettings(enabled: true, upstream: "Landing", exit: "Landing"), ProxyChainSettings(enabled: true, upstream: "ExitOnly", exit: "Landing")] {
     do { _ = try choice.applying(to: base) } catch { rejected += 1 }

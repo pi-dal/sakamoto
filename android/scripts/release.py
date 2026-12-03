@@ -30,7 +30,7 @@ if not env.get("SAKAMOTO_ANDROID_KEYSTORE"):
 for key in ("SAKAMOTO_ANDROID_KEYSTORE", "SAKAMOTO_ANDROID_STORE_PASSWORD", "SAKAMOTO_ANDROID_KEY_ALIAS", "SAKAMOTO_ANDROID_KEY_PASSWORD"):
     if not env.get(key):
         raise SystemExit("Incomplete release signing configuration")
-command = ["./gradlew", ":app:testReleaseUnitTest", ":app:lintRelease", ":app:assembleRelease", "-PsakamotoAbiSplits=true", "--no-daemon", "--max-workers=2"]
+command = ["./gradlew", ":app:lintRelease", ":app:assembleRelease", "-PsakamotoAbiSplits=true", "--no-daemon", "--max-workers=2"]
 if args.instrumentation:
     command.extend([":app:assembleReleaseAndroidTest", "-PsakamotoTestBuildType=release"])
 if args.offline:

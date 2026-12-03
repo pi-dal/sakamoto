@@ -634,6 +634,11 @@ func (m *model) toggleSetting(i int) tea.Cmd {
 		m.notice = "Click again to upload node credentials, subscription URLs and rule sources to your configured bucket"
 		return nil
 	}
+	if r.label == "Share rule conf via S3" && m.cfg.S3.Enabled && !m.cfg.S3.ConfIncluded() && m.pendingDelete != "s3conf:confirm" {
+		m.pendingDelete = "s3conf:confirm"
+		m.notice = "Click again to upload this device's rule conf (possibly with private host mappings) to the bucket"
+		return nil
+	}
 	confirmCloud := r.label == "Sync sources to iCloud" && !m.cfg.ICloud.Enabled
 	confirmConf := r.label == "Include conf and rule includes" && m.cfg.ICloud.Enabled && !m.cfg.ICloud.IncludeConf
 	if (confirmCloud || confirmConf) && m.pendingDelete != "icloud:confirm" {
@@ -649,7 +654,7 @@ func (m *model) toggleSetting(i int) tea.Cmd {
 		return nil
 	}
 	m.notice = "Saved · regenerate to apply on the next connection"
-	if r.label == "Sync sources to S3" {
+	if r.label == "Sync sources to S3" || r.label == "Share rule conf via S3" {
 		m.notice = "Saved; S3 sync runs every minute in the watcher"
 	}
 	if r.label == "Sync sources to iCloud" || r.label == "Include conf and rule includes" {

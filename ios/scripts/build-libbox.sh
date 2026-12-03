@@ -8,6 +8,14 @@ VERSION=v1.14.2
 SOURCE="${SING_BOX_SOURCE:-$(go env GOMODCACHE)/github.com/sagernet/sing-box@${VERSION}}"
 TARGETS="${LIBBOX_TARGETS:-ios,iossimulator}"
 OUTPUT_DIR="${IOS_FRAMEWORK_OUTPUT_DIR:-${REPO_ROOT}/ios/Frameworks}"
+# The private patches and badlinkname dependencies are verified against the
+# Go release pinned in mise.toml (the iOS OOM-profiler crash came from a Go
+# runtime change). Another toolchain must pass the native suite first.
+PINNED_GO="$(sed -n 's/^go = "\(.*\)"$/\1/p' "${REPO_ROOT}/mise.toml" | head -1)"
+ACTUAL_GO="$(go env GOVERSION)"
+[ "${ACTUAL_GO}" = "go${PINNED_GO}" ] || [ "${LIBBOX_ALLOW_GO_VERSION:-0}" = 1 ] || {
+    echo "Expected Go ${PINNED_GO} from mise.toml, found ${ACTUAL_GO}. Run the native mobile suite before setting LIBBOX_ALLOW_GO_VERSION=1." >&2; exit 1;
+}
 [ -d "${SOURCE}" ] || { echo "Missing sing-box ${VERSION}: run mise run mobile:tools" >&2; exit 1; }
 if [ -d "${SOURCE}/.git" ]; then
     DETECTED_VERSION="$(git -C "${SOURCE}" describe --tags --abbrev=0 2>/dev/null || true)"
@@ -37,36 +45,17 @@ chmod +x "${SAKAMOTO_MOBILE_GO_BIN}/go"
 cp -R "${SOURCE}" "${WORK}/sing-box"
 chmod -R u+w "${WORK}/sing-box"
 python3 "${REPO_ROOT}/scripts/patch-libbox-network.py" "${WORK}/sing-box"
+python3 "${REPO_ROOT}/scripts/patch-libbox-snapshot.py" "${WORK}/sing-box"
 python3 "${REPO_ROOT}/scripts/patch-libbox-location.py" "${WORK}/sing-box"
 python3 "${REPO_ROOT}/ios/scripts/patch-libbox-profile.py" "${WORK}/sing-box"
 gofmt -w "${WORK}/sing-box/experimental/libbox/oom_report.go"
 gofmt -w "${WORK}/sing-box/experimental/libbox/sakamoto_location.go" "${WORK}/sing-box/daemon/sakamoto_location.go"
+gofmt -w "${WORK}/sing-box/experimental/libbox/log.go"
 gofmt -w "${WORK}/sing-box/experimental/libbox/command_server.go" "${WORK}/sing-box/experimental/libbox/monitor.go" \
     "${WORK}/sing-box/protocol/tailscale/endpoint.go" "${WORK}/sing-box/protocol/tailscale/sakamoto_transport.go" \
     "${WORK}/sing-box/daemon/sakamoto_service.go" "${WORK}/sing-box/route/rule/sakamoto_domains.go"
 
-python3 - "${WORK}/sing-box/cmd/internal/build_libbox/main.go" "${DETECTED_VERSION#v}-sakamoto" <<'PY'
-from pathlib import Path
-import json
-import sys
-p = Path(sys.argv[1])
-s = p.read_text()
-anchor = 'currentTag, err := build_shared.ReadTag()\n\tif err != nil {\n\t\tcurrentTag = "unknown"\n\t}'
-assert s.count(anchor) == 1, "Upstream native version drift"
-s = s.replace(anchor, 'currentTag := ' + json.dumps(sys.argv[2]))
-anchor = '_ "github.com/sagernet/gomobile"'
-assert s.count(anchor) == 1, "Upstream builder import drift"
-s = s.replace(anchor, anchor + '\n\t_ "github.com/pi-dal/sakamoto/pkg/mobilecore"\n\t_ "github.com/pi-dal/sakamoto/pkg/mobileexperiment"\n\t_ "github.com/pi-dal/sakamoto/pkg/mobilegen"\n\t_ "github.com/pi-dal/sakamoto/pkg/mobilelocation"')
-anchor = 'args = append(args, "./experimental/libbox")'
-assert s.count(anchor) == 2, "Upstream bind target drift"
-# Only change the Apple occurrence, never the Android builder.
-pos = s.index('func buildApple()')
-s = s[:pos] + s[pos:].replace(anchor, 'args = append(args, "./experimental/libbox", "github.com/pi-dal/sakamoto/pkg/mobilecore", "github.com/pi-dal/sakamoto/pkg/mobileexperiment", "github.com/pi-dal/sakamoto/pkg/mobilegen", "github.com/pi-dal/sakamoto/pkg/mobilelocation")', 1)
-anchor = 'func buildApple() {'
-assert s.count(anchor) == 1, "Upstream Apple builder drift"
-s = s.replace(anchor, anchor + '\n\tif wrapper := os.Getenv("SAKAMOTO_MOBILE_GO_BIN"); wrapper != "" {\n\t\tif err := os.Setenv("PATH", wrapper+string(os.PathListSeparator)+os.Getenv("PATH")); err != nil { panic(err) }\n\t}')
-p.write_text(s)
-PY
+python3 "${REPO_ROOT}/scripts/patch-libbox-builder.py" "${WORK}/sing-box" apple "${DETECTED_VERSION#v}-sakamoto"
 gofmt -w "${WORK}/sing-box/cmd/internal/build_libbox/main.go"
 cd "${WORK}/sing-box"
 # The upstream iOS stubs disable every debug knob, including DERP-only binds.

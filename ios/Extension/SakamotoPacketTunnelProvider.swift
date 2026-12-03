@@ -36,6 +36,8 @@ open class SakamotoPacketTunnelProvider: NEPacketTunnelProvider {
     private let memorySourceLock = NSLock()
     private let memoryResetLock = NSLock()
     private var lastMemoryReset: String?
+    private let memoryResponder = MemoryPressureResponder()
+    @MainActor private var memoryPressure = MemoryPressureGate()
     private let locationRuntime = ProviderLocationRuntime()
     var locationProxyPort: Int? { locationRuntime.snapshot().enabled ? locationRuntime.port : nil }
     func setLocationFallback(_ address: String) { locationRuntime.setFallback(address) }
@@ -151,6 +153,12 @@ open class SakamotoPacketTunnelProvider: NEPacketTunnelProvider {
         let cacheDirectory = sharedDirectory + "/Library/Caches"
         try FileManager.default.createDirectory(atPath: workingDirectory, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(atPath: cacheDirectory, withIntermediateDirectories: true)
+        // Crash, OOM and power reports hold connection metadata and, in builds
+        // before the libbox snapshot patch, the injected configuration. They are
+        // device diagnostics: keep them out of device and iCloud backups.
+        var reportsDirectory = URL(fileURLWithPath: workingDirectory, isDirectory: true)
+        var reportResources = URLResourceValues(); reportResources.isExcludedFromBackup = true
+        try reportsDirectory.setResourceValues(reportResources)
 
         // Per-start options win; providerConfiguration is the cold-launch
         // fallback persisted by SakamotoNE.NETunnelController.
@@ -479,9 +487,13 @@ open class SakamotoPacketTunnelProvider: NEPacketTunnelProvider {
             return
         }
         let (content, settings) = try ProviderExperimentRunner.prepared(options, root: root)
-        // Preflight before closing the previous monitor or service.
+        // Preflight before closing the previous monitor or service. The check
+        // builds a second box next to the running one; record its peak cost so
+        // device evidence can decide whether it should move to the app.
+        let preflightBefore = TunnelRuntimeEvidence.memoryBytes()
         var error: NSError?
         _ = LibboxCheckConfig(content, &error)
+        TunnelRuntimeEvidence.record(stage: "Apply preflight", message: "before_bytes=\(preflightBefore.map(String.init) ?? "unavailable"); valid=\(error == nil)")
         if let error { throw error }
         let rollback = TunnelLiveReplacement(previous: tunnelStartOptions, receipt: appliedReceipt)
         let previousFingerprint = appliedFingerprint
@@ -550,7 +562,7 @@ open class SakamotoPacketTunnelProvider: NEPacketTunnelProvider {
         guard let id = options.profileID, let settings else { return }
         guard let server = commandServer else { throw ProviderStartupError("Core command server unavailable") }
         let instanceID = server.runningInstanceID()
-        let runner = try ProviderExperimentRunner(profileID: id, settings: settings, content: content, root: root, prober: ProviderLearningProber(server: server, instanceID: instanceID)) { [weak self] candidate in
+        let runner = try ProviderExperimentRunner(profileID: id, settings: settings, content: content, root: root, prober: ProviderLearningProber(server: server, instanceID: instanceID), memoryPressure: memoryPressure.elevated) { [weak self] candidate in
             guard let self, let server = self.commandServer, self.operationGate.state == nil else {
                 throw ProviderStartupError("Provider stopped or configuration is being applied")
             }
@@ -660,14 +672,31 @@ open class SakamotoPacketTunnelProvider: NEPacketTunnelProvider {
     private func startMemoryObservation() {
         memorySourceLock.lock(); defer { memorySourceLock.unlock() }
         guard memoryPressureSource == nil, operationGate.state != .stopping else { return }
-        let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: DispatchQueue(label: "com.pidal.sakamoto.memory-pressure"))
+        let source = DispatchSource.makeMemoryPressureSource(eventMask: [.normal, .warning, .critical], queue: DispatchQueue(label: "com.pidal.sakamoto.memory-pressure"))
         source.setEventHandler { [weak self, weak source] in
             guard let self, let source, self.operationGate.state != .stopping else { return }
-            let critical = source.data.rawValue & DispatchSource.MemoryPressureEvent.critical.rawValue != 0
-            TunnelRuntimeEvidence.record(stage: "Memory pressure", message: "System signal=\(critical ? "critical" : "warning")")
+            let event = source.data
+            self.respondToMemoryPressure(MemoryPressureResponder.level(warning: event.contains(.warning), critical: event.contains(.critical)))
         }
         memoryPressureSource = source
         source.resume()
+    }
+
+    /// Runs on the serial memory-pressure queue, never the main actor: the
+    /// native release blocks for one Go collection.
+    private func respondToMemoryPressure(_ level: MemoryPressureResponder.Level) {
+        let action = memoryResponder.action(for: level)
+        if action.releaseMemory {
+            let before = TunnelRuntimeEvidence.memoryBytes().map(String.init) ?? "unavailable"
+            MobilecoreReleaseMemory()
+            TunnelRuntimeEvidence.record(stage: "Memory pressure", message: "System signal=warning; Go heap released; before_bytes=\(before)")
+        } else if action.elevated {
+            TunnelRuntimeEvidence.record(stage: "Memory pressure", message: "System signal=\(level.rawValue)")
+        }
+        Task { @MainActor [weak self] in
+            guard let self, self.memoryPressure.accept(action), self.operationGate.state != .stopping else { return }
+            self.experimentRunner?.setMemoryPressure(action.elevated)
+        }
     }
 
     private func stopMemoryObservation() {

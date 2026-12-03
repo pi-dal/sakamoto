@@ -1,10 +1,10 @@
 module github.com/pi-dal/sakamoto/desktop
 
-go 1.27.1
+go 1.27.3
 
 require (
 	github.com/ebitengine/purego v0.11.1
-	github.com/egoist/mygo v0.6.2
+	github.com/egoist/mygo v0.10.0
 	github.com/oneo-me/onevra/source v0.2026.14
 	github.com/pi-dal/sakamoto v0.0.0
 	github.com/sagernet/sing-box v1.14.2

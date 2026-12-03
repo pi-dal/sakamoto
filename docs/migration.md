@@ -11,6 +11,10 @@
 
 The LaunchDaemon controls TUN as root. A user-owned socket (`0600`) allows the TUI to request connect/disconnect without repeated sudo. The watcher handles group fallback and optional macOS HTTP/HTTPS proxy restore. Both launchd jobs start automatically (`RunAtLoad`/`KeepAlive`), **but they do not automatically connect sing-box**: after every reboot, log in and click **Connect**. Protected DNS also needs this explicit reconnect; its old DNS snapshot is restored on supervisor startup only when restoration succeeds and port 53 is free. See [startup and reboot behavior](dns-protection.md#startup-and-reboot-behavior).
 
+Fresh macOS setup copies the approved supervisor and core to a root-owned service directory. Existing canonical installations migrate through the interactive `sakamoto service-update` procedure. Regenerate and apply the profile after upgrading to remove old implicit node exclusions. Service updates pin the installed core version, including during rollback.
+
+Regenerate existing profiles to apply dual-stack TUN capture and the updated DNS and VMess import rules. A privileged core reads a private snapshot of its configuration and local rule/TLS assets. Reconnect to apply staged changes, including learned-rule file updates. After a crash, automatic rollback requires the captured inputs to match. Inspect the prior policy before explicitly rolling back a changed configuration.
+
 ## Check services and repair the command link
 
 Run `sakamoto setup --check` to inspect the current service/configuration state without changes. Running `sakamoto setup` again reports installed services; it does not start or reconnect the VPN and refuses to replace existing, partial or unavailable services. Source builds use `./sakamoto setup` from the repository root.

@@ -112,7 +112,16 @@ func syncSourcesWithRead(localDir string, cfg *config.Config, cfgPath string, re
 	if len(cfg.ICloud.Files) == 0 && !cfg.ICloud.IncludeConf {
 		return nil, fmt.Errorf("set icloud.files or enable icloud.include_conf")
 	}
-	pairs, err := sourcePairsWithRead(localDir, cfg, readSource)
+	statePath := filepath.Join(localDir, "icloud-state.json")
+	current := state{}
+	if b, exists, err := read(statePath); err != nil {
+		return nil, err
+	} else if exists {
+		if err := json.Unmarshal(b, &current); err != nil {
+			return nil, err
+		}
+	}
+	pairs, err := sourcePairsWithRead(localDir, cfg, current, readSource)
 	if err != nil {
 		return nil, err
 	}
@@ -140,13 +149,23 @@ func syncSourcesWithRead(localDir string, cfg *config.Config, cfgPath string, re
 			return nil, err
 		}
 	}
-	statePath := filepath.Join(localDir, "icloud-state.json")
-	current := state{}
-	if b, exists, err := read(statePath); err != nil {
-		return nil, err
-	} else if exists {
-		if err := json.Unmarshal(b, &current); err != nil {
+	for _, pair := range pairs {
+		s := settingsSourceNamed(pair.name)
+		if s == nil || pair.local != filepath.Join(localDir, s.name) {
+			continue
+		}
+		_, mirrored, err := readSource(pair.local)
+		if sourceUnavailable(err) {
+			continue
+		}
+		if err != nil {
 			return nil, err
+		}
+		// A first-time empty device downloads instead of publishing an empty list.
+		if _, synced := current[pair.name]; synced || mirrored || s.present(cfg) {
+			if err := mirrorSetting(*s, localDir, cfg, readSource); err != nil {
+				return nil, err
+			}
 		}
 	}
 	var actions []syncAction
@@ -216,6 +235,19 @@ func syncSourcesWithRead(localDir string, cfg *config.Config, cfgPath string, re
 				rb = []byte(canonical)
 			}
 		}
+		if settingsSourceNamed(pair.name) != nil {
+			var err error
+			if le {
+				if lb, err = canonicalSetting(pair.name, lb); err != nil {
+					return nil, err
+				}
+			}
+			if re {
+				if rb, err = canonicalSetting(pair.name, rb); err != nil {
+					return nil, err
+				}
+			}
+		}
 		previous, known := current[pair.name]
 		if !le && re {
 			if known {
@@ -259,6 +291,13 @@ func syncSourcesWithRead(localDir string, cfg *config.Config, cfgPath string, re
 		}
 		if err := checkPath(base, action.target); err != nil {
 			return updates, err
+		}
+		// sakamoto.yaml is adopted first so a failed mirror write is rebuilt
+		// from the new settings rather than re-uploading the old ones.
+		if s := settingsSourceNamed(action.pair.name); s != nil && action.target == action.pair.local {
+			if err := adoptSetting(*s, cfg, cfgPath, action.data); err != nil {
+				return updates, err
+			}
 		}
 		if err := atomic(action.target, action.data); err != nil {
 			return updates, err

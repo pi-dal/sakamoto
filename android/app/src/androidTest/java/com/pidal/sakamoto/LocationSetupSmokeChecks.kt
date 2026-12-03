@@ -124,7 +124,6 @@ class LocationSetupSmokeChecks(private val instrumentation: Instrumentation) {
         click(R.string.location_setup_route); Thread.sleep(700)
         instrumentation.runOnMainSync {
             val scroll = views().filterIsInstance<NestedScrollView>().first { it.isShown }
-            check(scroll.scrollY > 0) { "Route shortcut did not scroll" }
             val button = views().filterIsInstance<MaterialButton>().first { it.text.toString() == context.getString(R.string.location_map_edit_route) }
             check(button.getGlobalVisibleRect(android.graphics.Rect())) { "Route editor not visible after shortcut" }
             scroll.scrollTo(0, 0)

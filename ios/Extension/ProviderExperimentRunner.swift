@@ -18,6 +18,13 @@ final class ProviderExperimentRunner {
     private var lastVerificationAt = Date.distantPast
     private var client: LibboxCommandClient?
     private var handler: ExperimentCommandHandler?
+    /// Fences callbacks: only the newest command-client attachment is heard.
+    private var attachment: UInt64 = 0
+    private var attachmentObservesEvidence = false
+    /// OS memory pressure pauses Connections/Log evidence, not fallback.
+    private var memoryPressure: Bool
+    /// True while a connected attachment carries Connections/Log evidence.
+    private(set) var evidenceAttached = false
     private var monitor: Task<Void, Never>?
     private var monitorSignal: AsyncStream<Void>.Continuation?
     private var probeWake: Task<Void, Never>?
@@ -27,9 +34,9 @@ final class ProviderExperimentRunner {
     private var operation: Task<Void, Never>?
     private var removal: Task<Void, Error>?
     private var tracker: MobileexperimentExperimentTracker?
-    private var groups: [ExperimentGroup] = []
+    private(set) var groups: [ExperimentGroup] = []
     private var mode = ""
-    private var connected = false
+    private(set) var connected = false
     private var stopped = false
     private var busy = false
     private var firstLogs = true
@@ -48,10 +55,10 @@ final class ProviderExperimentRunner {
     }
     private var recoveryCommands: RecoveryCommands?
 
-    init(profileID: String, settings: ExperimentSettings, content: String, root: URL, recoveryCommands: RecoveryCommands? = nil, prober: MobileexperimentLearningProberProtocol? = nil, apply: @escaping (String) async throws -> Void) throws {
+    init(profileID: String, settings: ExperimentSettings, content: String, root: URL, recoveryCommands: RecoveryCommands? = nil, prober: MobileexperimentLearningProberProtocol? = nil, memoryPressure: Bool = false, apply: @escaping (String) async throws -> Void) throws {
         try settings.validate()
         _ = try ExperimentFiles.directory(profileID: profileID, root: root)
-        self.profileID = profileID; self.settings = settings
+        self.profileID = profileID; self.settings = settings; self.memoryPressure = memoryPressure
         self.root = root; self.apply = apply; self.recoveryCommands = recoveryCommands; self.prober = prober
         var proxyError: NSError?
         proxyTag = settings.learningEnabled ? MobileexperimentProxyOutbound(content, &proxyError) : ""
@@ -89,24 +96,8 @@ final class ProviderExperimentRunner {
         guard monitor == nil, !stopped else { return }
         guard settings.requiresMonitoring else { status("Monitoring disabled"); return }
         healthSince = Int64(Date().timeIntervalSince1970)
-        let options = LibboxCommandClientOptions()
-        if settings.learningEnabled {
-            options.addCommand(LibboxCommandConnections); options.addCommand(LibboxCommandLog)
-        }
-        options.addCommand(LibboxCommandGroup); options.addCommand(LibboxCommandClashMode)
-        options.statusInterval = 5_000_000_000
-        let handler = ExperimentCommandHandler(owner: self)
-        self.handler = handler
-        client = LibboxNewCommandClient(handler, options)
-        if let client {
-            recoveryCommands = RecoveryCommands(
-                test: { tag in try await Task.detached { try client.urlTest(tag) }.value },
-                select: { selector, tag in try await Task.detached { try client.selectOutbound(selector, outboundTag: tag) }.value },
-                settle: {},
-                settleFor: { seconds in try await Task.sleep(nanoseconds: UInt64(seconds) * NSEC_PER_SEC) }
-            )
-        }
-        status("Monitoring while VPN runs")
+        attachClient()
+        status(observationStatus)
         let signals = AsyncStream<Void>(bufferingPolicy: .bufferingNewest(1)) { continuation in
             monitorSignal = continuation
             continuation.yield(())
@@ -117,6 +108,9 @@ final class ProviderExperimentRunner {
                 let fallbackEligible = self.settings.fallbacks.contains { selector, chain in self.groups.first(where: { $0.tag == selector }).map { chain.contains($0.selected) } ?? false }
                 if !self.connected, let client = self.client {
                     _ = try? await Task.detached { try client.connect() }.value
+                    // A pressure change may replace the attachment while
+                    // connect is in flight; never leave the old one open.
+                    if client !== self.client { Task.detached { try? client.disconnect() } }
                 } else if self.settings.fallbackEnabled && fallbackEligible && !self.busy {
                     try? self.beginRecovery(manual: false)
                 } else if !self.busy, !self.editsPending(), self.mode == "rule",
@@ -132,6 +126,51 @@ final class ProviderExperimentRunner {
                 self.scheduleWake()
             }
         }
+    }
+
+    private var observesEvidence: Bool { settings.learningEnabled && !memoryPressure }
+    private var observationStatus: String {
+        settings.learningEnabled && memoryPressure ? "Learning paused under memory pressure; fallback monitoring continues" : "Monitoring while VPN runs"
+    }
+
+    private func attachClient() {
+        let options = LibboxCommandClientOptions()
+        let evidence = observesEvidence
+        if evidence {
+            options.addCommand(LibboxCommandConnections); options.addCommand(LibboxCommandLog)
+        }
+        options.addCommand(LibboxCommandGroup); options.addCommand(LibboxCommandClashMode)
+        options.statusInterval = 5_000_000_000
+        attachment &+= 1
+        attachmentObservesEvidence = evidence
+        let handler = ExperimentCommandHandler(owner: self, attachment: attachment)
+        self.handler = handler
+        client = LibboxNewCommandClient(handler, options)
+        if let client {
+            recoveryCommands = RecoveryCommands(
+                test: { tag in try await Task.detached { try client.urlTest(tag) }.value },
+                select: { selector, tag in try await Task.detached { try client.selectOutbound(selector, outboundTag: tag) }.value },
+                settle: {},
+                settleFor: { seconds in try await Task.sleep(nanoseconds: UInt64(seconds) * NSEC_PER_SEC) }
+            )
+        }
+    }
+
+    fileprivate func isCurrent(_ value: UInt64) -> Bool { value == attachment && !stopped }
+
+    /// Pause or resume in-extension learning evidence. Fallback keeps its
+    /// Group/ClashMode channel through a fresh attachment; the running core,
+    /// its connections and learned rules are untouched.
+    func setMemoryPressure(_ elevated: Bool) {
+        guard memoryPressure != elevated else { return }
+        memoryPressure = elevated
+        guard !stopped, settings.learningEnabled, monitor != nil, let old = client else { return }
+        if recovering { operation?.cancel() }
+        availability(false)
+        attachClient()
+        Task.detached { try? old.disconnect() }
+        status(observationStatus)
+        wakeMonitor()
     }
 
     private func scheduleWake() {
@@ -181,13 +220,14 @@ final class ProviderExperimentRunner {
         stopped = true; generation &+= 1; activeCheck?.cancel(); monitorSignal?.finish(); probeWake?.cancel(); monitor?.cancel(); operation?.cancel(); removal?.cancel()
         let client = client; self.client = nil
         Task.detached { try? client?.disconnect() }
-        connected = false; tracker = nil; groups = []; recovery.reset()
+        connected = false; evidenceAttached = false; tracker = nil; groups = []; recovery.reset()
         status("Stopped")
     }
     func availability(_ value: Bool) {
         guard !stopped else { return }
         let changed = connected != value
         connected = value; firstLogs = true
+        evidenceAttached = value && attachmentObservesEvidence
         if !value { generation &+= 1; activeCheck?.cancel(); groups = []; mode = ""; recovery.reset(); schedule.reset(); status("Waiting for the core command channel") }
         if changed { wakeMonitor() }
     }
@@ -385,20 +425,29 @@ final class ProviderExperimentRunner {
 
 private final class ExperimentCommandHandler: NSObject, LibboxCommandClientHandlerProtocol, @unchecked Sendable {
     private weak var owner: ProviderExperimentRunner?
-    init(owner: ProviderExperimentRunner) { self.owner = owner }
-    func connected() { Task { @MainActor [weak self] in self?.owner?.availability(true) } }
-    func disconnected(_ message: String?) { Task { @MainActor [weak self] in self?.owner?.availability(false) } }
+    private let attachment: UInt64
+    init(owner: ProviderExperimentRunner, attachment: UInt64) { self.owner = owner; self.attachment = attachment }
+    /// Deliver on the main actor only while this attachment is current.
+    private func deliver(_ body: @escaping @MainActor (ProviderExperimentRunner) -> Void) {
+        let attachment = attachment
+        Task { @MainActor [weak self] in
+            guard let owner = self?.owner, owner.isCurrent(attachment) else { return }
+            body(owner)
+        }
+    }
+    func connected() { deliver { $0.availability(true) } }
+    func disconnected(_ message: String?) { deliver { $0.availability(false) } }
     func setDefaultLogLevel(_ level: Int32) {}
     func clearLogs() {}
     func writeStatus(_ message: LibboxStatusMessage?) {}
     func writeOutbounds(_ message: LibboxOutboundGroupItemIteratorProtocol?) {}
-    func initializeClashMode(_ list: LibboxStringIteratorProtocol?, currentMode: String?) { Task { @MainActor [weak self] in self?.owner?.clashMode(currentMode) } }
-    func updateClashMode(_ value: String?) { Task { @MainActor [weak self] in self?.owner?.clashMode(value) } }
+    func initializeClashMode(_ list: LibboxStringIteratorProtocol?, currentMode: String?) { deliver { $0.clashMode(currentMode) } }
+    func updateClashMode(_ value: String?) { deliver { $0.clashMode(value) } }
     func writeLogs(_ iterator: LibboxLogIteratorProtocol?) {
         var lines: [String] = []
         while iterator?.hasNext() == true { if let entry = iterator?.next() { lines.append(entry.message) } }
         let batch = lines
-        Task { @MainActor [weak self] in self?.owner?.observeLogs(batch) }
+        deliver { $0.observeLogs(batch) }
     }
     func writeGroups(_ iterator: LibboxOutboundGroupIteratorProtocol?) {
         var values: [ExperimentGroup] = []
@@ -413,17 +462,32 @@ private final class ExperimentCommandHandler: NSObject, LibboxCommandClientHandl
             values.append(.init(tag: group.tag, selected: group.selected, items: items))
         }
         let batch = values
-        Task { @MainActor [weak self] in self?.owner?.updateGroups(batch) }
+        deliver { $0.updateGroups(batch) }
     }
+    private struct ConnectionObservation: Sendable {
+        let id, domain, destination, network, outbound, rule: String
+        let closed: Bool
+        let downlink: Int64
+    }
+    /// One main-actor hop per libbox batch, not per connection: a page load
+    /// can open dozens of connections, and each Task costs a heap allocation
+    /// and a context switch in the memory-limited extension.
     func write(_ events: LibboxConnectionEvents?) {
         guard events?.reset == false else { return }
         let iterator = events?.iterator()
+        var batch: [ConnectionObservation] = []
         while iterator?.hasNext() == true {
             guard let event = iterator?.next(), let c = event.connection,
                   event.type == LibboxConnectionEventNew || event.type == LibboxConnectionEventClosed else { continue }
-            let id = event.id_, domain = c.domain, destination = c.destination, network = c.network, outbound = c.outbound, rule = c.rule
-            let closed = event.type == LibboxConnectionEventClosed, downlink = c.downlinkTotal
-            Task { @MainActor [weak self] in self?.owner?.observeConnection(id: id, domain: domain, destination: destination, network: network, outbound: outbound, rule: rule, closed: closed, downlink: downlink) }
+            batch.append(.init(id: event.id_, domain: c.domain, destination: c.destination, network: c.network, outbound: c.outbound,
+                               rule: c.rule, closed: event.type == LibboxConnectionEventClosed, downlink: c.downlinkTotal))
+        }
+        guard !batch.isEmpty else { return }
+        let observations = batch
+        deliver { owner in
+            for o in observations {
+                owner.observeConnection(id: o.id, domain: o.domain, destination: o.destination, network: o.network, outbound: o.outbound, rule: o.rule, closed: o.closed, downlink: o.downlink)
+            }
         }
     }
 }

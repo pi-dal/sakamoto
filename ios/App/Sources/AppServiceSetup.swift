@@ -42,6 +42,7 @@ enum AppServiceSetup {
     /// Idempotent libbox setup for the app process. Crash-report sources are
     /// distinct per process so reports never overwrite each other.
     static func apply() throws {
+        configureGeoIPCache()
         let shared = try AppPaths.sharedDirectory()
         let cache = shared.appendingPathComponent("Library/Caches", isDirectory: true)
         let options = LibboxSetupOptions()
@@ -56,6 +57,23 @@ enum AppServiceSetup {
         LibboxSetup(options, &error)
         if let error {
             throw error
+        }
+    }
+
+    /// Generation runs in a fresh temporary directory. Without a persistent
+    /// cache every Generate must reach GitHub for GeoIP rule sets. Only the
+    /// app generates, so the cache stays in the app's own container, out of
+    /// backups (it is re-downloadable). Failure leaves the cache disabled.
+    static func configureGeoIPCache() {
+        guard var directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("GeoIP", isDirectory: true) else { return }
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            var values = URLResourceValues(); values.isExcludedFromBackup = true
+            try directory.setResourceValues(values)
+            MobilegenSetGeoIPCacheDirectory(directory.path)
+        } catch {
+            TunnelDiagnostics.record(stage: "GeoIP cache", error: error)
         }
     }
 }

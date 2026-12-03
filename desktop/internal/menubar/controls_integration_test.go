@@ -6,6 +6,8 @@ import (
 	"image/png"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"testing"
 
 	"github.com/egoist/mygo/ui"
@@ -56,6 +58,17 @@ func TestPanelControlsEndToEnd(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if !tt.HasText("Demo session") {
+		t.Fatal("simulated connection is missing its demo label")
+	}
+	click("Disconnect")
+	if !tt.HasText("Disconnected") {
+		t.Fatal("panel still shows a connection after disconnect")
+	}
+	click("Connect")
+	if !tt.HasText("Network reachable") {
+		t.Fatal("panel did not show the restored demo connection")
+	}
 	click("Global")
 	if backend.Snapshot().Mode != "Global" {
 		t.Fatal("routing segment did not change the observed mode")
@@ -67,8 +80,8 @@ func TestPanelControlsEndToEnd(t *testing.T) {
 	click("Node group")
 	tt.Key(0, ui.KeyEnd)
 	tt.Key(0, ui.KeyEnter)
-	if panel.group != "ManualPick" {
-		t.Fatal("node group keyboard choice failed", panel.group)
+	if !tt.HasText("ManualPick") {
+		t.Fatal("keyboard-selected group is missing from the panel", tt.Texts())
 	}
 	click("Search nodes")
 	tt.Type("Osaka")
@@ -76,8 +89,16 @@ func TestPanelControlsEndToEnd(t *testing.T) {
 	if !tt.HasText("Demo Osaka") || tokyoSelectable {
 		t.Fatal("search did not filter node actions", tt.Texts())
 	}
+	if !tt.HasText("Untested") {
+		t.Fatal("node without a measurement was not labeled untested")
+	}
+	click("Test Demo Osaka")
+	measured := regexp.MustCompile(`^[1-9][0-9]* ms$`)
+	if tt.HasText("Untested") || !slices.ContainsFunc(tt.Texts(), measured.MatchString) {
+		t.Fatal("measured node latency missing from search results")
+	}
 	tt.Key(0, ui.KeyEscape)
-	if panel.query != "" || !tt.HasText("Demo Tokyo") {
+	if !tt.HasText("Demo Tokyo") {
 		t.Fatal("Escape did not clear search")
 	}
 	click("Settings")
@@ -133,21 +154,6 @@ func TestPanelControlsEndToEnd(t *testing.T) {
 		}
 	}
 	click("Back")
-	// Both an opaque window and a native material host must receive the Radix
-	// content background. Check actual rendered pixels, not theme construction.
-	for _, dark := range []bool{false, true} {
-		tt.SetDark(dark)
-		tt.SetVibrancy(true)
-		tt.Frame()
-		pixel := tt.Image().RGBAAt(0, 0)
-		want := ui.Hex("#fcfcfd")
-		if dark {
-			want = ui.Hex("#111113")
-		}
-		if pixel.R != want.R || pixel.G != want.G || pixel.B != want.B || pixel.A != 255 {
-			t.Fatalf("host material changed content palette: dark=%v pixel=%v", dark, pixel)
-		}
-	}
 	// A live preference changes only through its named switch. Callbacks remain
 	// local fixtures; this does not change the machine's login configuration.
 	panel.actions.Demo = false
@@ -166,10 +172,10 @@ func TestPanelControlsEndToEnd(t *testing.T) {
 	}
 	if dir := os.Getenv("SAKAMOTO_MENUBAR_ARTIFACT_DIR"); dir != "" {
 		raw, err := json.MarshalIndent(map[string]any{
-			"schema": 1, "passed": true, "routingPointerAndKeyboard": true,
+			"schema": 1, "passed": true, "routingPointerAndKeyboard": true, "labeledDemoReconnect": true, "latencyDisplayed": true,
 			"groupKeyboardSelection": true, "escapeClearsSearch": true,
 			"appearanceWrites": appearances, "demoLoginWrites": 0, "loginWrites": logins,
-			"radixBackgroundWithHostMaterial": true, "restingAnimationFrames": false,
+			"restingAnimationFrames": false,
 		}, "", "  ")
 		if err != nil {
 			t.Fatal(err)

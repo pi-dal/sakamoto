@@ -12,9 +12,9 @@ On iOS, open Settings → iCloud Sync → Choose TUI iCloud folder and select th
 same `sakamoto` folder in iCloud Drive, or the custom directory configured in the
 TUI. Sync uses the selected folder directly, without adding another `sakamoto`
 subdirectory. Access is saved as a security-scoped bookmark; reselect the folder
-if authorization expires. Each directory has a separate conflict baseline.
+if authorization expires. The app checks that the selected folder belongs to iCloud Drive before copying sources. Each directory and profile has a separate conflict baseline.
 An empty device can download `nodes.txt` on first sync. Differing existing local
-and cloud nodes without a shared baseline remain a conflict and are not overwritten.
+and cloud nodes without a shared baseline require a choice. Use **Resolve conflicting files** to keep the device or iCloud copies for the listed files. A change to either version requires a fresh review.
 While iCloud transfers files, the app reports the pending downloads or uploads.
 Run Sync now again to check completion. Downloaded files are staged in the
 selected profile. Use Config → Apply changes to use them.
@@ -46,6 +46,8 @@ If `conf:` points at `~/.sakamoto/sources/current/macOS.conf`, the cloud copies 
 sakamoto/
 ├── nodes.txt
 ├── groups.json
+├── policy.json
+├── subscriptions.json
 └── sources/current/
     ├── macOS.conf
     └── sr_top500_banlist_ad_5_25.conf
@@ -54,6 +56,8 @@ sakamoto/
 Relative includes are discovered recursively on **both sides**, so a cloud-only conf or a cloud edit that introduces a new nested include downloads its dependencies too. Include paths stay within the conf's source directory, with cycle/depth/size limits. For a local conf outside the runtime directory (e.g. Downloads), the cloud copy uses `conf/<filename>.conf` and keeps relative subdirectories. To share across Macs, use matching runtime-relative paths or the same external main filename; sync does not change `conf:` or select another rule profile for you.
 
 `groups.json` shares `RealityAuto` and `OthersAuto` exclusions using original source-node names. TUI, iOS and Android retain those exclusions when new nodes arrive; local remark changes do not change their source identity. `{}` explicitly clears the shared exclusions. Custom groups, device paths, API credentials and local node overrides stay on their device. After downloading a group change, regenerate and apply the checked configuration.
+
+`policy.json` and `subscriptions.json` share routing rules (`policy:`) and subscription sources (`subscriptions:`) in the same format iOS, Android and S3 use. On the desktop they are mirrors of `sakamoto.yaml`, which stays the source of truth: a downloaded change is validated with the shared mobile rules, saved into `sakamoto.yaml`, then mirrored. They sync automatically once either exists locally or in the folder. Clearing every rule publishes `[]`, so the clear reaches other devices instead of looking like a deletion. Proxy chains (`chain_enabled`, `chain_exit`, `socks_exit`), uTLS fingerprints, API credentials and sync settings never leave the device. An exit server listed in `nodes.txt` still syncs as an ordinary node; each device decides whether to chain through it.
 
 `files:` remains the explicit list for nodes and other source paths. Safe relative subdirectories are supported; **Additional source paths** in Settings edits this list. The conf and its includes do not need to be manually listed. To keep the old nodes-only behavior, set `include_conf: false`.
 

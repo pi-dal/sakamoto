@@ -16,7 +16,7 @@ import SakamotoKit
 // core, and faking it would violate the docs/tui.md rule that a control
 // action must never report success for work that did not happen.
 
-public enum TunnelControllerError: Error, Equatable, Sendable {
+public enum TunnelControllerError: Error, LocalizedError, Equatable, Sendable {
     /// manager.connection is not a NETunnelProviderSession (misconfigured
     /// provider protocol).
     case notTunnelSession
@@ -31,6 +31,23 @@ public enum TunnelControllerError: Error, Equatable, Sendable {
     /// always includes one; absence means an older/misbehaving provider.
     case responseMissingState
     case providerTimedOut
+
+    public var errorDescription: String? {
+        switch self {
+        case .notTunnelSession:
+            return "The saved VPN profile is not a packet-tunnel session. Disconnect and reconnect to recreate it."
+        case .messageNotAccepted:
+            return "The VPN provider is not ready to receive this request. Wait for the tunnel state to settle and try again."
+        case .emptyProviderResponse:
+            return "The VPN provider returned an empty response. Disconnect and reconnect, then try again."
+        case .providerReported(let message):
+            return message.isEmpty ? "The VPN provider rejected the configuration." : message
+        case .responseMissingState:
+            return "The VPN provider did not confirm the applied configuration. Disconnect and reconnect, then try again."
+        case .providerTimedOut:
+            return "The VPN provider did not respond in time. Check the tunnel state and try again."
+        }
+    }
 }
 
 public final class NETunnelController: TunnelControlling, @unchecked Sendable {

@@ -102,7 +102,7 @@ class NodeGroupSmokeChecks(private val instrumentation: Instrumentation) {
                 com.pidal.sakamoto.runtime.ProxyGroupEdit("RealityAuto", "urltest", listOf("Renamed node", "Review B")))
             automaticConfig = ProxyGroupEditing.apply(automaticConfig,
                 com.pidal.sakamoto.runtime.ProxyGroupEdit("ManualPick", members = listOf("Renamed node", "Review B")))
-            ConfigRepository.saveGeneratedEdit(context, automaticConfig)
+            ConfigRepository.saveGeneratedEdit(context, automaticConfig, expected = ConfigRepository.load(context))
             instrumentation.runOnMainSync {
                 groups = ProxyGroupEditorFragment().apply { arguments = Bundle().apply { putString("tag", "RealityAuto") } }
                 activity.openChild(groups, context.getString(R.string.group_edit)); activity.supportFragmentManager.executePendingTransactions()
@@ -131,6 +131,7 @@ class NodeGroupSmokeChecks(private val instrumentation: Instrumentation) {
                 }
             }
             val stateFile = org.json.JSONObject(File(context.filesDir, "sakamoto-config.json").readText())
+            updatedRoot.put("experimental", org.json.JSONObject("""{"cache_file":{"enabled":true,"cache_id":"foreign"}}"""))
             stateFile.put("generatedContent", updatedRoot.toString())
             val packageBytes = java.io.ByteArrayOutputStream()
             java.util.zip.ZipOutputStream(packageBytes).use { zip ->
@@ -139,6 +140,10 @@ class NodeGroupSmokeChecks(private val instrumentation: Instrumentation) {
             com.pidal.sakamoto.runtime.TunnelPackage.import(context, java.io.ByteArrayInputStream(packageBytes.toByteArray()))
             val afterImport = ConfigRepository.load(context)
             check(ProxyGroupEditing.groups(afterImport.generatedContent).first { it.tag == "RealityAuto" }.members == listOf("Renamed node", "New Reality"))
+            val cacheID = org.json.JSONObject(afterImport.runtimeContent).getJSONObject("experimental").getJSONObject("cache_file").getString("cache_id")
+            check(cacheID != "foreign" && java.util.UUID.fromString(cacheID).toString() == cacheID)
+            ConfigRepository.save(context, afterImport)
+            check(ConfigRepository.load(context).runtimeContent == afterImport.runtimeContent)
             check(afterImport.automaticGroups.first { it.tag == "RealityAuto" }.excludedMembers == listOf("Review B"))
             instrumentation.runOnMainSync {
                 groups = ProxyGroupEditorFragment().apply { arguments = Bundle().apply { putString("tag", "RealityAuto") } }

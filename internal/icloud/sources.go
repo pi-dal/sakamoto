@@ -84,7 +84,7 @@ func checkPath(root, path string) error {
 	return nil
 }
 
-func sourcePairsWithRead(localDir string, cfg *config.Config, readSource func(string) ([]byte, bool, error)) ([]sourcePair, error) {
+func sourcePairsWithRead(localDir string, cfg *config.Config, known state, readSource func(string) ([]byte, bool, error)) ([]sourcePair, error) {
 	confDeferred := false
 	pairs := map[string]sourcePair{}
 	locals := map[string]string{}
@@ -109,6 +109,13 @@ func sourcePairsWithRead(localDir string, cfg *config.Config, readSource func(st
 	if cfg.AutomaticGroupExclusions != nil || !os.IsNotExist(localGroups) || !os.IsNotExist(remoteGroups) {
 		if err := add(sourcesync.GroupsFile, filepath.Join(localDir, sourcesync.GroupsFile)); err != nil {
 			return nil, err
+		}
+	}
+	for _, s := range settingsSources {
+		if _, synced := known[s.name]; includeSetting(s, localDir, cfg, synced) {
+			if err := add(s.name, filepath.Join(localDir, s.name)); err != nil {
+				return nil, err
+			}
 		}
 	}
 	for _, name := range cfg.ICloud.Files {

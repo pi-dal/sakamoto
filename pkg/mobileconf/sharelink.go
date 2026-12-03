@@ -67,7 +67,7 @@ func ParseShareLinesChecked(lines []string) (nodes []map[string]any, notices []s
 			tag = u.Hostname()
 		}
 		chain := strings.ToUpper(q.Get("chain")) // Shadowrocket chain parameter.
-		if u.User == nil && sch != "vmess" && sch != "sub" && sch != "socks" && sch != "socks5" {
+		if u.User == nil && sch != "vmess" && sch != "sub" && sch != "socks" && sch != "socks5" && sch != "ss" {
 			continue
 		}
 		var node map[string]any
@@ -181,12 +181,17 @@ func ParseShareLinesChecked(lines []string) (nodes []map[string]any, notices []s
 					node["password"] = pw
 				}
 			}
+		case "ss":
+			var ssErr error
+			if node, ssErr = shadowsocksNode(line, tag, q); ssErr != nil {
+				return nil, nil, ssErr
+			}
 		case "sub":
 			// Report nested subscription links; configure them in sakamoto.yaml.
 			nested++
 		}
 		// Shadowrocket obfs= selects websocket or gRPC transport.
-		if node != nil && node["type"] != "hysteria2" && node["type"] != "tuic" && node["type"] != "vmess" {
+		if node != nil && node["type"] != "hysteria2" && node["type"] != "tuic" && node["type"] != "vmess" && node["type"] != "shadowsocks" {
 			switch q.Get("obfs") {
 			case "websocket", "ws":
 				node["transport"] = map[string]any{"type": "ws", "path": orEmpty(q.Get("path"), "/")}
