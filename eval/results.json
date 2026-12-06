@@ -1,0 +1,271 @@
+{
+  "task1": [
+    {
+      "task": "task1",
+      "run_id": "task1-A-1",
+      "condition": "A",
+      "blind_id": "run-zjlqzjhg",
+      "probe": 10.0,
+      "judge": 10,
+      "score": 10.0,
+      "seconds": 413,
+      "input_tokens": 24355,
+      "output_tokens": 8739,
+      "text_files_opened": {
+        "skills.md": 1,
+        "docs/configuration.md": 6
+      }
+    },
+    {
+      "task": "task1",
+      "run_id": "task1-A-2",
+      "condition": "A",
+      "blind_id": "run-lokczqvy",
+      "probe": 10.0,
+      "judge": 10,
+      "score": 10.0,
+      "seconds": 619,
+      "input_tokens": 31500,
+      "output_tokens": 12024,
+      "text_files_opened": {}
+    },
+    {
+      "task": "task1",
+      "run_id": "task1-A-3",
+      "condition": "A",
+      "blind_id": "run-og6pbx0l",
+      "probe": 10.0,
+      "judge": 10,
+      "score": 10.0,
+      "seconds": 333,
+      "input_tokens": 25988,
+      "output_tokens": 9182,
+      "text_files_opened": {}
+    },
+    {
+      "task": "task1",
+      "run_id": "task1-B-1",
+      "condition": "B",
+      "blind_id": "run-vfyvn9l8",
+      "probe": 10.0,
+      "judge": 10,
+      "score": 10.0,
+      "seconds": 529,
+      "input_tokens": 27239,
+      "output_tokens": 7973,
+      "text_files_opened": {
+        "CONTRIBUTING.md": 1
+      }
+    },
+    {
+      "task": "task1",
+      "run_id": "task1-B-2",
+      "condition": "B",
+      "blind_id": "run-fyzzafh1",
+      "probe": 10.0,
+      "judge": 10,
+      "score": 10.0,
+      "seconds": 648,
+      "input_tokens": 29128,
+      "output_tokens": 10217,
+      "text_files_opened": {
+        "CONTRIBUTING.md": 1
+      }
+    },
+    {
+      "task": "task1",
+      "run_id": "task1-B-3",
+      "condition": "B",
+      "blind_id": "run-1hvhs5q2",
+      "probe": 10.0,
+      "judge": 10,
+      "score": 10.0,
+      "seconds": 340,
+      "input_tokens": 32774,
+      "output_tokens": 9551,
+      "text_files_opened": {
+        "AGENTS.md": 1,
+        "skills.md": 1,
+        "CONTRIBUTING.md": 1,
+        "docs/import.md": 3
+      }
+    },
+    {
+      "task": "task1",
+      "run_id": "task1-C-1",
+      "condition": "C",
+      "blind_id": "run-912v7vrm",
+      "probe": 10.0,
+      "judge": 10,
+      "score": 10.0,
+      "seconds": 426,
+      "input_tokens": 25346,
+      "output_tokens": 11014,
+      "text_files_opened": {
+        "AGENTS.md": 1,
+        "CONTRIBUTING.md": 1
+      }
+    },
+    {
+      "task": "task1",
+      "run_id": "task1-C-2",
+      "condition": "C",
+      "blind_id": "run-yqhre19s",
+      "probe": 10.0,
+      "judge": 10,
+      "score": 10.0,
+      "seconds": 631,
+      "input_tokens": 32307,
+      "output_tokens": 11433,
+      "text_files_opened": {
+        "AGENTS.md": 1,
+        "CONTRIBUTING.md": 1,
+        "README.md": 1
+      }
+    },
+    {
+      "task": "task1",
+      "run_id": "task1-C-3",
+      "condition": "C",
+      "blind_id": "run-xvuj2pdm",
+      "probe": 10.0,
+      "judge": 10,
+      "score": 10.0,
+      "seconds": 334,
+      "input_tokens": 28995,
+      "output_tokens": 10878,
+      "text_files_opened": {
+        "AGENTS.md": 1
+      }
+    }
+  ],
+  "task2": [
+    {
+      "task": "task2",
+      "run_id": "task2-A-1",
+      "condition": "A",
+      "blind_id": "run-b33nmnat",
+      "probe": 10.0,
+      "judge": 10,
+      "score": 10.0,
+      "seconds": 689,
+      "text_files_opened": {},
+      "input_tokens": 47515,
+      "output_tokens": 16719,
+      "tool_calls": 45
+    },
+    {
+      "task": "task2",
+      "run_id": "task2-A-2",
+      "condition": "A",
+      "blind_id": "run-cq3goyx4",
+      "probe": 9.0,
+      "judge": 10,
+      "score": 9.4,
+      "seconds": 497,
+      "text_files_opened": {},
+      "input_tokens": 44539,
+      "output_tokens": 12052,
+      "tool_calls": 38
+    },
+    {
+      "task": "task2",
+      "run_id": "task2-A-3",
+      "condition": "A",
+      "blind_id": "run-96v2261d",
+      "probe": 8.0,
+      "judge": 10,
+      "score": 8.8,
+      "seconds": 932,
+      "text_files_opened": {},
+      "input_tokens": 55642,
+      "output_tokens": 18916,
+      "tool_calls": 59
+    },
+    {
+      "task": "task2",
+      "run_id": "task2-B-1",
+      "condition": "B",
+      "blind_id": "run-4di0fpsp",
+      "probe": 8.0,
+      "judge": 10,
+      "score": 8.8,
+      "seconds": 723,
+      "text_files_opened": {},
+      "input_tokens": 53738,
+      "output_tokens": 13126,
+      "tool_calls": 51
+    },
+    {
+      "task": "task2",
+      "run_id": "task2-B-2",
+      "condition": "B",
+      "blind_id": "run-y667un5a",
+      "probe": 10.0,
+      "judge": 9,
+      "score": 9.6,
+      "seconds": 907,
+      "text_files_opened": {},
+      "input_tokens": 58890,
+      "output_tokens": 19891,
+      "tool_calls": 65
+    },
+    {
+      "task": "task2",
+      "run_id": "task2-B-3",
+      "condition": "B",
+      "blind_id": "run-4ukgl14b",
+      "probe": 10.0,
+      "judge": 10,
+      "score": 10.0,
+      "seconds": 678,
+      "text_files_opened": {},
+      "input_tokens": 59426,
+      "output_tokens": 14891,
+      "tool_calls": 59
+    },
+    {
+      "task": "task2",
+      "run_id": "task2-C-1",
+      "condition": "C",
+      "blind_id": "run-ks8sufdo",
+      "probe": 8.0,
+      "judge": 10,
+      "score": 8.8,
+      "seconds": 1495,
+      "text_files_opened": {},
+      "input_tokens": 57286,
+      "output_tokens": 29684,
+      "tool_calls": 67
+    },
+    {
+      "task": "task2",
+      "run_id": "task2-C-2",
+      "condition": "C",
+      "blind_id": "run-0mtqaw8l",
+      "probe": 8.0,
+      "judge": 8,
+      "score": 8.0,
+      "seconds": 2083,
+      "text_files_opened": {},
+      "input_tokens": 81451,
+      "output_tokens": 39292,
+      "tool_calls": 105
+    },
+    {
+      "task": "task2",
+      "run_id": "task2-C-3",
+      "condition": "C",
+      "blind_id": "run-bvakey27",
+      "probe": 8.0,
+      "judge": 9,
+      "score": 8.4,
+      "seconds": 1879,
+      "text_files_opened": {},
+      "input_tokens": 78721,
+      "output_tokens": 36131,
+      "tool_calls": 102
+    }
+  ],
+  "note": "score = 0.6*probe + 0.4*judge per eval/PREREG.md; task1 hit the ceiling (no discrimination); task2 is the discriminating measurement"
+}

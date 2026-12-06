@@ -1,0 +1,12 @@
+{
+  "base": "b5ff26bcc732e843d11d1baa83c3567383ec10a5",
+  "note": "chain rebuilt after round 1 so eval/ audit metadata never exists inside replicate checkouts (round-1 contamination fix, see REPORT.md). Conditions are linear commits on top of base; `git diff base <cond>` verified to touch only AGENTS.md/skills.md (cond-A empty vs base by construction).",
+  "conditions": {
+    "A": {"sha": "f325aab8a58f05fd3e320cda3a229d72529b0982", "text": "original AGENTS.md (357B) + original skills.md (2984B) = 3341 bytes"},
+    "B": {"sha": "1de2a4c626790c59293bb11f0a467bb0bddf55e3", "text": "AGENTS.md E2E-only (207B) + domain-only skills.md (470B) = 677 bytes"},
+    "C": {"sha": "fe6fcbe835054e681cc3aa622e487bf06ce0f991", "text": "minimal AGENTS.md (330B), no skills.md = 330 bytes"}
+  },
+  "superseded_round1": {"base": "f6c780f3e599ed65862111dc5717271c1dfff92b", "A": "12f7f432952d45ce4e5d43ee2650eb6ff329a471", "B": "af7c4ccbc8c9abab414ea822aa70fb6e314984e0", "C": "6729f7bdfb4f8af948cdb98dfea4d3298501f7e1"},
+  "subject_model": "magpie/devin/swe-2-1",
+  "judge_model": "magpie/catsco/deepseek-flash"
+}
