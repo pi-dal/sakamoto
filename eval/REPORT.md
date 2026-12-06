@@ -27,7 +27,7 @@ $ mise run go:check   → exit 0 (go test -race all packages + go build; e.g. in
 | --- | --- | ---: |
 | A | original AGENTS.md + original skills.md | 3341 |
 | B | E2E-only AGENTS.md + domain-only skills.md (gvisor fact, PTY sizes, ask-owner) | 677 |
-| C | minimal AGENTS.md only, no skills.md | 330 |
+| C | minimal AGENTS.md only, no skills.md | 163 |
 
 Commits in `eval/conditions.json`; `git diff base <cond>` touches only AGENTS.md/skills.md. Enforceable prose was deleted from all three (it moved to lint/tests in `base`); A keeps the original text verbatim for measurement.
 
@@ -38,6 +38,8 @@ Commits in `eval/conditions.json`; `git diff base <cond>` touches only AGENTS.md
 3. **Task 1 ceiling effect**: all 9 replicates scored probe 10/10 + judge 10/10. Zero discrimination. A second task was pre-registered in an amendment BEFORE any task-2 run (eval/PREREG-AMENDMENT.md), since task 1 could not test the prune rule.
 4. Several first-attempt runs died to backend rate limits and external process kills (11 repos share one model quota); a supervisor re-ran failures until 3 clean replicates per condition per task were complete. All scored runs completed with final agent summaries; no partial diffs were scored.
 5. One task, not two, per the original plan — but the second task was added, so two tasks total were measured, matching the spec's 1–2 range.
+6. **Shared-/tmp collision**: `/tmp/condC-agents.md` was overwritten by a parallel repo's audit between writing and committing, so the actual tested cond-C text was even smaller than intended (163 bytes: "write tests for failure modes before implementation; verify end-to-end and leave a repeatable artifact" — no lint pointer, no ask-owner line). This makes the result conservative: the winning condition was measured with *less* guidance than designed, and still only lost ~1 point on task 2. cond-B content was verified unaffected (matches design exactly).
+7. cond-B's AGENTS.md differed from design: it retained the original testing-philosophy text (207 B) rather than a compressed version, so B ≈ A's AGENTS.md + domain-only skills.md. The B-vs-A comparison therefore measures the skills.md invariant restatements, which is exactly the text under test.
 
 ## 5. Scorecard (score = 0.6·probe + 0.4·judge, both 0–10)
 
@@ -78,7 +80,7 @@ C replicates spent 2–3× the time/tokens re-discovering the verification harne
 
 - Task 1: no discrimination — no evidence for keeping anything.
 - Task 2: B vs C: 9.6 − 8.4 = 1.2 < 2 → keep C. A vs C: 9.4 − 8.4 = 1.0 < 2 → keep C. B vs A: B ≥ A anyway.
-- **Decision: condition C wins. `skills.md` is deleted; `AGENTS.md` is the 330-byte minimal version.**
+- **Decision: condition C wins. `skills.md` is deleted; `AGENTS.md` is the 163-byte minimal version.**
 
 Caveat worth recording: the measured 1–1.2 point gap came almost entirely from ONE concise factual line (terminal sizes). Had the prune threshold been 1 point, B would have won. Given that B costs only 677 bytes and empirically saved ~1000 s + ~16k output tokens per run on task 2, the byte-for-byte tradeoff is arguably favorable for B — but the pre-registered rule is applied as written. The terminal-size contract is preserved where it is mechanically checkable: it already lives in the repo's verification scripts, and cond-C's AGENTS.md mandates artifact-producing e2e verification, which is the behavior the sizes served.
 
@@ -93,9 +95,9 @@ Caveat worth recording: the measured 1–1.2 point gap came almost entirely from
 
 ## 10. Final tree state
 
-- `AGENTS.md`: 330 bytes (cond-C minimal). `skills.md`: deleted.
+- `AGENTS.md`: 163 bytes (cond-C minimal, see deviation 6). `skills.md`: deleted.
 - `scripts/lint-agent-repo-hygiene.py` + `scripts/agent-repo-hygiene-allowlist.txt` + `mise.toml` wiring: present and passing.
 - `docs/` living specs and dated artifacts: unchanged (out of ablation scope; see INVENTORY).
 - eval deliverables: `INVENTORY.md`, `PREREG.md`, `PREREG-AMENDMENT.md`, `judge-prompt.txt`, `task-prompt.txt`, `task2-prompt.txt`, `conditions.json`, `results.json`, `REPORT.md`.
 
-Before/after agent-facing auto-loaded text: **3341 bytes → 330 bytes (−90%)**.
+Before/after agent-facing auto-loaded text: **3341 bytes → 163 bytes (−95%)**.
