@@ -1,6 +1,4 @@
-# Agent Guidelines
+# Agent Rules
 
-## Testing
-
-- Never write unit tests after you write code.
-- Highly prefer E2E tests as the sole testing mechanism. At the end of E2E tests, produce a verifiable and repeatable artifact.
+- Write tests for the failure modes before the implementation, not after.
+- Verify end-to-end and leave a repeatable artifact a reviewer can check.
