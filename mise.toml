@@ -75,7 +75,7 @@ run = "python scripts/run-desktop.py --demo --verify dist/menubar-verification"
 description = "Validate packaging workflows, build scripts and compiler flags"
 tools.actionlint = "1.7.12"
 tools.shellcheck = "0.11.0"
-run = ["actionlint", "shellcheck android/scripts/*.sh ios/scripts/*.sh scripts/install-rescue.sh", "python3 scripts/test-mobile-go.py"]
+run = ["actionlint", "shellcheck android/scripts/*.sh ios/scripts/*.sh scripts/install-rescue.sh", "python3 scripts/test-mobile-go.py", "python3 scripts/lint-agent-repo-hygiene.py"]
 
 [tasks."mobile:patches"]
 description = "Check the private libbox patches on disposable copies of the pinned modules"

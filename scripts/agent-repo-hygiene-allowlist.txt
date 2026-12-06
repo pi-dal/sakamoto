@@ -1,0 +1,12 @@
+# Keyed sha256 prefixes (16 hex chars) of public IPv4 literals reviewed in the
+# audit baseline. Each entry is hash('sakamoto-lint-v1:' + ip). Adding a new
+# public literal to the repo requires a new entry here plus owner review.
+02289bfe2656b12d
+0c4c1e74c01878db
+2848ed89313aa85f
+2aa744e1dd779d25
+76f8884bd2eaf728
+98a5cadea91d834a
+ad4a4b9ef402151a
+c49272ffd953953d
+eb8e89e72e315b1f
