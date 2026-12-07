@@ -27,7 +27,9 @@ parser.add_argument('--export-ios', type=Path, help='Write a complete private .s
 args = parser.parse_args()
 if sum(bool(value) for value in (args.serial, args.export, args.export_ios)) != 1:
     parser.error('Use a device serial, --export ZIP_PATH, or --export-ios PACKAGE_PATH')
-root = Path.home() / '.config/sakamoto'
+# Resolve once: macOS tempdirs live behind the /var -> /private/var symlink,
+# and the sandbox checks below compare resolved input paths against root.
+root = (Path.home() / '.config/sakamoto').resolve()
 serial = args.serial
 pkg = 'com.pidal.sakamoto'
 adb = ['adb', '-s', serial]
