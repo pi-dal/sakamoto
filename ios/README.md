@@ -35,6 +35,17 @@ activation.
 
 ## Core stability and repair
 
+iOS **0.1.33 (43)** is a performance release. UI lists parse outbound JSON once
+per render instead of quadratically; URL-test and Tailscale ping waits are
+event-driven rather than fixed sleeps or polling. The provider pauses experiment
+probes while the tunnel sleeps, caches formatter/regex/UserDefaults lookups,
+and experiment and virtual-location polling stops offscreen. Widget latency
+refreshes are throttled with trailing updates. The shared core also skips
+stopped-state conflict polling, caches watcher/proxy configuration by file
+identity, and parallelizes subscription/GeoIP/Tailscale generation work.
+Behavioral settings, recovery policy, VPN policy and native versions are
+unchanged.
+
 iOS **0.1.28 (37)** fixes a native crash while generating a memory report. The
 iOS Libbox build uses Go’s public profiling API to write all six profiles and
 keeps the existing memory protection. A simulator integration test triggers
