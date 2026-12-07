@@ -27,7 +27,15 @@ cleanup() { [ -z "${created}" ] || xcrun simctl delete "${created}" >/dev/null 2
 trap cleanup EXIT
 if [ -z "${SAKAMOTO_TEST_SIMULATOR:-}" ]; then
     runtime="$(xcrun simctl list runtimes available -j | python3 -c 'import json,sys; r=[x for x in json.load(sys.stdin)["runtimes"] if x["platform"]=="iOS"]; print(r[-1]["identifier"])')"
-    device="$(xcrun simctl list devicetypes -j | python3 -c 'import json,sys; d=[x for x in json.load(sys.stdin)["devicetypes"] if x["name"].startswith("iPhone")]; print(d[-1]["identifier"])')"
+    # maxRuntimeVersion encodes major.minor.patch at 16/8/8 bits. Legacy
+    # device types sort last in simctl output yet cannot run current iOS
+    # runtimes, so filter compatibility before choosing the identifier.
+    device="$(xcrun simctl list devicetypes -j | python3 -c 'import json,sys
+rt=json.load(sys.stdin)["devicetypes"]
+# iOS 27.0 encodes as (27 << 16); only use unlimited/max-covered device types.
+d=[x for x in rt if x["name"].startswith("iPhone") and x["maxRuntimeVersion"] >= (27 << 16)]
+d.sort(key=lambda x: x["identifier"])
+print(d[-1]["identifier"])')"
     created="$(xcrun simctl create sakamoto-native-suite "${device}" "${runtime}")"
     SAKAMOTO_TEST_SIMULATOR="${created}"
 fi
