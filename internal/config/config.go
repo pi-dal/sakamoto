@@ -116,9 +116,12 @@ func DefaultDir() string {
 	// Existing installations keep using the old directory until their root
 	// LaunchDaemon is migrated. Do not silently detach the TUI from a live VPN.
 	old := legacyDir()
-	if c, err := net.DialTimeout("unix", filepath.Join(old, "svc.sock"), 150*time.Millisecond); err == nil {
-		_ = c.Close() // probe only: no data to flush
-		return old
+	sock := filepath.Join(old, "svc.sock")
+	if _, err := os.Stat(sock); err == nil {
+		if c, err := net.DialTimeout("unix", sock, 150*time.Millisecond); err == nil {
+			_ = c.Close() // probe only: no data to flush
+			return old
+		}
 	}
 	home, _ := os.UserHomeDir()
 	return filepath.Join(home, ".sakamoto")
@@ -128,7 +131,7 @@ func legacyDir() string {
 	return filepath.Join(home, ".config", "sakamoto")
 }
 
-func Default() *Config {
+func defaultBase(generateSecret bool) *Config {
 	c := &Config{
 		Fallbacks:         map[string][]string{"MainProxy": {"RealityAuto", "OthersAuto"}},
 		FallbackEnabled:   true,
@@ -138,7 +141,9 @@ func Default() *Config {
 		SwitchMinInterval: 5 * time.Minute,
 	}
 	c.API.URL = "http://127.0.0.1:9090"
-	c.API.Secret, _ = NewAPISecret() // generation failure is rejected by ValidateAPISecret before use
+	if generateSecret {
+		c.API.Secret, _ = NewAPISecret() // generation failure is rejected by ValidateAPISecret before use
+	}
 	home, _ := os.UserHomeDir()
 	c.ConfPath = filepath.Join(home, "Downloads", "sr_top500_banlist_ad.conf")
 	c.SRJSONPath = filepath.Join(home, "Documents", "Shadowrocket.json")
@@ -172,8 +177,23 @@ func Default() *Config {
 	return c
 }
 
+func Default() *Config {
+	return defaultBase(true)
+}
+
+func yamlMapLookup(mapping *yaml.Node, key string) *yaml.Node {
+	if mapping == nil || mapping.Kind != yaml.MappingNode {
+		return nil
+	}
+	for i := 0; i+1 < len(mapping.Content); i += 2 {
+		if mapping.Content[i].Value == key {
+			return mapping.Content[i+1]
+		}
+	}
+	return nil
+}
+
 func Load(path string) (*Config, error) {
-	c := Default()
 	b, err := os.ReadFile(path)
 	if os.IsNotExist(err) && path == DefaultPath() {
 		legacy := filepath.Join(legacyDir(), "sakamoto.yaml")
@@ -184,31 +204,40 @@ func Load(path string) (*Config, error) {
 	}
 	if err != nil {
 		if os.IsNotExist(err) {
-			return c, nil // No sidecar yet; use defaults.
+			return Default(), nil // No sidecar yet; use defaults.
 		}
 		return nil, err
 	}
-	if err := yaml.Unmarshal(b, c); err != nil {
+	c := defaultBase(false)
+	var doc yaml.Node
+	if err := yaml.Unmarshal(b, &doc); err != nil {
 		return nil, err
+	}
+	var root *yaml.Node
+	if doc.Kind == yaml.DocumentNode && len(doc.Content) > 0 {
+		root = doc.Content[0]
+	}
+	if root != nil {
+		if err := root.Decode(c); err != nil {
+			return nil, err
+		}
+	}
+	apiNode := yamlMapLookup(root, "api")
+	if c.API.Secret == "" && (apiNode == nil || yamlMapLookup(apiNode, "secret") == nil) {
+		c.API.Secret, _ = NewAPISecret()
 	}
 	// Old sidecars have no experiment setting: retain a previously generated
 	// proxy final rather than silently changing them to the new off=direct mode.
-	var marker struct {
-		Experiment *yaml.Node `yaml:"experiment"`
-		ICloud     *struct {
-			IncludeConf *bool `yaml:"include_conf"`
-		} `yaml:"icloud"`
-	}
-	if err := yaml.Unmarshal(b, &marker); err != nil {
-		return nil, err
-	}
+	expNode := yamlMapLookup(root, "experiment")
+	expMissing := expNode == nil || (expNode.Kind == yaml.ScalarNode && expNode.Tag == "!!null")
+	icloudNode := yamlMapLookup(root, "icloud")
 	// An old nodes-only consent must not silently expand to private confs.
 	// Fresh configs use the new default; existing iCloud sections opt in by
 	// explicitly setting include_conf or confirming the new TUI control.
-	if marker.ICloud != nil && marker.ICloud.IncludeConf == nil {
+	if icloudNode != nil && icloudNode.Kind == yaml.MappingNode && yamlMapLookup(icloudNode, "include_conf") == nil {
 		c.ICloud.IncludeConf = false
 	}
-	if marker.Experiment == nil {
+	if expMissing {
 		raw, e := os.ReadFile(filepath.Join(filepath.Dir(path), "config.json"))
 		if e == nil {
 			var prior struct {

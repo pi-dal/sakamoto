@@ -3,6 +3,7 @@ package gen
 
 import (
 	"bufio"
+	"bytes"
 	"fmt"
 	"io"
 	"net/http"
@@ -90,8 +91,8 @@ func readConfSource(source string, hc *http.Client) ([]byte, error) {
 	if len(body) > maxConfBytes {
 		return nil, fmt.Errorf("configuration exceeds the %d MiB limit", maxConfBytes>>20)
 	}
-	body = []byte(strings.TrimPrefix(string(body), "\ufeff"))
-	if !strings.Contains(string(body), "[General]") && !strings.Contains(string(body), "[Rule]") {
+	body = bytes.TrimPrefix(body, []byte("\ufeff"))
+	if !bytes.Contains(body, []byte("[General]")) && !bytes.Contains(body, []byte("[Rule]")) {
 		return nil, fmt.Errorf("%s is not a Shadowrocket conf (missing [General]/[Rule])", displaySource(source))
 	}
 	return body, nil
@@ -132,16 +133,20 @@ func ruleSetFetcher(hc *http.Client) func(source, target string, add func(line s
 		if resp.StatusCode != http.StatusOK {
 			return fmt.Errorf("RULE-SET %s: HTTP %d", displaySource(source), resp.StatusCode)
 		}
-		body, err := io.ReadAll(io.LimitReader(resp.Body, maxConfBytes+1))
-		if err != nil || len(body) > maxConfBytes {
-			return fmt.Errorf("RULE-SET %s could not be read or exceeded the size limit: %v", displaySource(source), errString(err))
-		}
-		sc := bufio.NewScanner(strings.NewReader(string(body)))
+		lr := &io.LimitedReader{R: resp.Body, N: maxConfBytes + 1}
+		sc := bufio.NewScanner(lr)
+		sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 		for sc.Scan() {
+			if lr.N <= 0 {
+				return fmt.Errorf("RULE-SET %s could not be read or exceeded the size limit: %v", displaySource(source), errString(nil))
+			}
 			add(sc.Text())
 		}
 		if err := sc.Err(); err != nil {
 			return fmt.Errorf("RULE-SET %s: %v", displaySource(source), errString(err))
+		}
+		if lr.N <= 0 {
+			return fmt.Errorf("RULE-SET %s could not be read or exceeded the size limit: %v", displaySource(source), errString(nil))
 		}
 		return nil
 	}

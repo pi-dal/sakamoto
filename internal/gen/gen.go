@@ -105,6 +105,12 @@ func Run(o Options) error {
 	client.Transport = contextTransport{ctx: ctx, base: transport, regional: regional}
 	hc = &client
 
+	var tsCh chan tailscaleInfo
+	if cfg.TailscaleOptimize {
+		tsCh = make(chan tailscaleInfo, 1)
+		go func() { tsCh <- detectTailscale() }()
+	}
+
 	p, err := parseConf(o.ConfPath, hc)
 	if err != nil {
 		return err
@@ -123,8 +129,8 @@ func Run(o Options) error {
 	}
 
 	ts := tailscaleInfo{}
-	if cfg.TailscaleOptimize {
-		ts = detectTailscale()
+	if tsCh != nil {
+		ts = <-tsCh
 	}
 	srsEntries, err := buildRules(p, rulesDir, o.GeoIPCacheDir, hc, ts)
 	if err != nil {
@@ -283,8 +289,10 @@ func Run(o Options) error {
 	if cfg.Experiment.Mode == "on" {
 		finalTag = exitTag
 	}
+	var learned experiment.State
 	if cfg.Experiment.Mode == "auto" || cfg.Experiment.CFRegionBlock {
-		learned, err := experiment.Load(out)
+		var err error
+		learned, err = experiment.Load(out)
 		if err != nil {
 			return fmt.Errorf("load auto-proxy rules: %w", err)
 		}
@@ -332,10 +340,6 @@ func Run(o Options) error {
 		b, err = experiment.PrepareProbe(b)
 		if err != nil {
 			return fmt.Errorf("prepare learning verification: %w", err)
-		}
-		learned, loadErr := experiment.Load(out)
-		if loadErr != nil {
-			return loadErr
 		}
 		b, err = experiment.PrepareLiveRules(b, out, learned.Domains)
 		if err != nil {

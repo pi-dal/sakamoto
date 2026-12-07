@@ -2,10 +2,10 @@
 package s3sync
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -276,9 +276,7 @@ func syncWithClient(ctx context.Context, cfgPath string, client *http.Client) ([
 	if _, ok := base.Hashes[sourcesync.GroupsFile]; ok && latest.AutomaticGroupExclusions == nil {
 		check.Files[sourcesync.GroupsFile] = "{}"
 	}
-	before, _ := json.Marshal(local)
-	after, _ := json.Marshal(check)
-	if !bytes.Equal(before, after) || !reflect.DeepEqual(latest.S3, cfg.S3) {
+	if local.MainConf != check.MainConf || !maps.Equal(local.Files, check.Files) || !reflect.DeepEqual(latest.S3, cfg.S3) {
 		return nil, errors.New("local sources changed during S3 sync; retry without overwriting")
 	}
 	cfg = latest // Preserve unrelated settings edited during the network request.

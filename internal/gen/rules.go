@@ -1,6 +1,7 @@
 package gen
 
 import (
+	"bufio"
 	"fmt"
 	"net"
 	"net/http"
@@ -8,6 +9,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/pi-dal/sakamoto/internal/config"
 	"github.com/pi-dal/sakamoto/pkg/mobileconf"
@@ -112,12 +114,17 @@ func buildRules(p *parsedConf, rulesDir, geoIPCacheDir string, hc *http.Client, 
 		if err != nil {
 			return nil, err
 		}
-		err = srs.Write(f, option.PlainRuleSet{
+		bw := bufio.NewWriterSize(f, 64*1024)
+		err = srs.Write(bw, option.PlainRuleSet{
 			Rules: []option.HeadlessRule{{Type: "default", DefaultOptions: hr}},
 		}, C.RuleSetVersion3)
+		flushErr := bw.Flush()
 		closeErr := f.Close()
 		if err != nil {
 			return nil, fmt.Errorf("compile rs-%s: %w", b, err)
+		}
+		if flushErr != nil {
+			return nil, fmt.Errorf("flush rs-%s: %w", b, flushErr)
 		}
 		if closeErr != nil {
 			return nil, fmt.Errorf("flush rs-%s: %w", b, closeErr)
@@ -159,12 +166,17 @@ func buildRules(p *parsedConf, rulesDir, geoIPCacheDir string, hc *http.Client, 
 			if b == "direct" {
 				p.directDomainSet = "rs-direct-domains"
 			}
-			writeErr := srs.Write(f2, option.PlainRuleSet{
+			bw2 := bufio.NewWriterSize(f2, 64*1024)
+			writeErr := srs.Write(bw2, option.PlainRuleSet{
 				Rules: []option.HeadlessRule{domainRule},
 			}, C.RuleSetVersion3)
+			flushErr := bw2.Flush()
 			closeErr := f2.Close()
 			if writeErr != nil {
 				return nil, fmt.Errorf("compile rs-%s-domains: %w", b, writeErr)
+			}
+			if flushErr != nil {
+				return nil, fmt.Errorf("flush rs-%s-domains: %w", b, flushErr)
 			}
 			if closeErr != nil {
 				return nil, fmt.Errorf("flush rs-%s-domains: %w", b, closeErr)
@@ -174,8 +186,13 @@ func buildRules(p *parsedConf, rulesDir, geoIPCacheDir string, hc *http.Client, 
 		}
 	}
 
-	// 2) Cache GeoIP data as local .srs files.
+	// 2) Cache GeoIP data as local .srs files (parallelized for multiple countries).
 	seenCountry := map[string]string{}
+	type geoTask struct {
+		cc      string
+		srsPath string
+	}
+	var geoTasks []geoTask
 	for _, gp := range p.geoip {
 		cc, tgt := gp[0], gp[1]
 		if len(cc) != 2 || strings.Trim(cc, "ABCDEFGHIJKLMNOPQRSTUVWXYZ") != "" {
@@ -188,13 +205,39 @@ func buildRules(p *parsedConf, rulesDir, geoIPCacheDir string, hc *http.Client, 
 			continue
 		}
 		seenCountry[cc] = tgt
-		srsPath := filepath.Join(rulesDir, "geoip-"+strings.ToLower(cc)+".srs")
-		if err := obtainGeoIP(hc, cc, srsPath, geoIPCacheDir); err != nil {
+		geoTasks = append(geoTasks, geoTask{
+			cc:      cc,
+			srsPath: filepath.Join(rulesDir, "geoip-"+strings.ToLower(cc)+".srs"),
+		})
+	}
+	if len(geoTasks) == 1 {
+		if err := obtainGeoIP(hc, geoTasks[0].cc, geoTasks[0].srsPath, geoIPCacheDir); err != nil {
 			return nil, err
 		}
+	} else if len(geoTasks) > 1 {
+		errs := make([]error, len(geoTasks))
+		sem := make(chan struct{}, 4)
+		var wg sync.WaitGroup
+		for i, t := range geoTasks {
+			wg.Add(1)
+			sem <- struct{}{}
+			go func(idx int, task geoTask) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				errs[idx] = obtainGeoIP(hc, task.cc, task.srsPath, geoIPCacheDir)
+			}(i, t)
+		}
+		wg.Wait()
+		for _, err := range errs {
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	for _, t := range geoTasks {
 		srsEntries = append(srsEntries, map[string]any{
-			"type": "local", "tag": "geoip-" + strings.ToLower(cc),
-			"format": "binary", "path": portableRulePath(rulesDir, srsPath)})
+			"type": "local", "tag": "geoip-" + strings.ToLower(t.cc),
+			"format": "binary", "path": portableRulePath(rulesDir, t.srsPath)})
 	}
 
 	return srsEntries, nil

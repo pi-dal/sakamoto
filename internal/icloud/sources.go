@@ -245,7 +245,10 @@ func LocalRuleIncludes(data []byte) ([]string, error) {
 	var includes []string
 	section := ""
 	for _, line := range strings.Split(text, "\n") {
-		line = strings.TrimSpace(inlineConfComment.Split(line, 2)[0])
+		if strings.Contains(line, "//") {
+			line = inlineConfComment.Split(line, 2)[0]
+		}
+		line = strings.TrimSpace(line)
 		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
 			section = strings.ToLower(line)
 			continue

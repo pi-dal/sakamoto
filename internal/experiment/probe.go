@@ -33,6 +33,63 @@ type ProbeResult struct {
 	Error      string `json:"error,omitempty"`
 }
 
+type probeConfig struct {
+	Inbounds []struct {
+		Type, Tag, Listen string
+		Port              int `json:"listen_port"`
+		Users             []struct{ Username, Password string }
+	} `json:"inbounds"`
+	Route struct {
+		Rules []struct {
+			Inbound          []string
+			Mode             string `json:"clash_mode"`
+			Action, Outbound string
+		}
+	} `json:"route"`
+}
+
+func (pc *probeConfig) urlFor(raw []byte, tag, cachedOutbound string) (*url.URL, error) {
+	for _, in := range pc.Inbounds {
+		if in.Tag != tag {
+			continue
+		}
+		if in.Type != "mixed" || in.Listen != "127.0.0.1" || in.Port < 1 || in.Port > 65535 || len(in.Users) != 1 || in.Users[0].Username != probeUser || len(in.Users[0].Password) < 32 {
+			break
+		}
+		endpoint := &url.URL{Scheme: "socks5h", Host: net.JoinHostPort(in.Listen, strconv.Itoa(in.Port)), User: url.UserPassword(probeUser, in.Users[0].Password)}
+		if tag == routeProbeTag {
+			return endpoint, nil
+		}
+		expected := "direct"
+		if tag == proxyProbeTag {
+			if cachedOutbound != "" {
+				expected = cachedOutbound
+			} else {
+				var err error
+				expected, err = ProxyOutbound(raw)
+				if err != nil {
+					return nil, err
+				}
+			}
+		}
+		for i, r := range pc.Route.Rules {
+			if len(r.Inbound) == 1 && r.Inbound[0] == tag && r.Action == "route" && r.Outbound == expected {
+				if tag == directProbeTag {
+					if r.Mode != "Rule" || i+1 == len(pc.Route.Rules) {
+						break
+					}
+					deny := pc.Route.Rules[i+1]
+					if len(deny.Inbound) != 1 || deny.Inbound[0] != tag || deny.Action != "reject" || deny.Mode != "" {
+						break
+					}
+				}
+				return endpoint, nil
+			}
+		}
+	}
+	return nil, fmt.Errorf("private learning listener %s is unavailable; regenerate the core configuration", tag)
+}
+
 // PrepareProbe adds private authenticated ingress for comparing the exact
 // configured exits without changing routes for ordinary application traffic.
 // Existing valid listeners are reused across generation and restarts.
@@ -49,11 +106,15 @@ func PrepareProbe(raw []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	var pc probeConfig
+	pcValid := json.Unmarshal(raw, &pc) == nil
 	inbounds, _ := data["inbounds"].([]any)
 	rules, _ := route["rules"].([]any)
 	for _, tag := range []string{directProbeTag, proxyProbeTag, routeProbeTag} {
-		if _, err := probeURL(raw, tag); err == nil {
-			continue
+		if pcValid {
+			if _, err := pc.urlFor(raw, tag, outbound); err == nil {
+				continue
+			}
 		}
 		// Never silently take over an unrelated listener using a reserved tag.
 		for _, v := range inbounds {
@@ -102,8 +163,13 @@ func PrepareProbe(raw []byte) ([]byte, error) {
 
 // ProbeReady requires both private listeners and their matching routes.
 func ProbeReady(raw []byte) bool {
+	var pc probeConfig
+	if err := json.Unmarshal(raw, &pc); err != nil {
+		return false
+	}
+	outbound, _ := ProxyOutbound(raw)
 	for _, tag := range []string{directProbeTag, proxyProbeTag, routeProbeTag} {
-		if _, err := probeURL(raw, tag); err != nil {
+		if _, err := pc.urlFor(raw, tag, outbound); err != nil {
 			return false
 		}
 	}
@@ -111,58 +177,11 @@ func ProbeReady(raw []byte) bool {
 }
 
 func probeURL(raw []byte, tag string) (*url.URL, error) {
-	var data struct {
-		Inbounds []struct {
-			Type, Tag, Listen string
-			Port              int `json:"listen_port"`
-			Users             []struct{ Username, Password string }
-		} `json:"inbounds"`
-		Route struct {
-			Rules []struct {
-				Inbound          []string
-				Mode             string `json:"clash_mode"`
-				Action, Outbound string
-			}
-		} `json:"route"`
-	}
-	if err := json.Unmarshal(raw, &data); err != nil {
+	var pc probeConfig
+	if err := json.Unmarshal(raw, &pc); err != nil {
 		return nil, err
 	}
-	for _, in := range data.Inbounds {
-		if in.Tag != tag {
-			continue
-		}
-		if in.Type != "mixed" || in.Listen != "127.0.0.1" || in.Port < 1 || in.Port > 65535 || len(in.Users) != 1 || in.Users[0].Username != probeUser || len(in.Users[0].Password) < 32 {
-			break
-		}
-		endpoint := &url.URL{Scheme: "socks5h", Host: net.JoinHostPort(in.Listen, strconv.Itoa(in.Port)), User: url.UserPassword(probeUser, in.Users[0].Password)}
-		if tag == routeProbeTag {
-			return endpoint, nil
-		}
-		expected := "direct"
-		if tag == proxyProbeTag {
-			var err error
-			expected, err = ProxyOutbound(raw)
-			if err != nil {
-				return nil, err
-			}
-		}
-		for i, r := range data.Route.Rules {
-			if len(r.Inbound) == 1 && r.Inbound[0] == tag && r.Action == "route" && r.Outbound == expected {
-				if tag == directProbeTag {
-					if r.Mode != "Rule" || i+1 == len(data.Route.Rules) {
-						break
-					}
-					deny := data.Route.Rules[i+1]
-					if len(deny.Inbound) != 1 || deny.Inbound[0] != tag || deny.Action != "reject" || deny.Mode != "" {
-						break
-					}
-				}
-				return endpoint, nil
-			}
-		}
-	}
-	return nil, fmt.Errorf("private learning listener %s is unavailable; regenerate the core configuration", tag)
+	return pc.urlFor(raw, tag, "")
 }
 
 // Probe checks only an origin HEAD response. It deliberately rejects denials,

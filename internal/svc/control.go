@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"os"
 	"os/exec"
 	"strings"
 	"syscall"
@@ -24,28 +23,11 @@ func (s *Server) apiClient(ctx context.Context) (*sbclient.Client, error) {
 	return apiClientAt(ctx, s.cfgPath)
 }
 func apiClientAt(ctx context.Context, path string) (*sbclient.Client, error) {
-	if err := validateAPIService(path); err != nil {
-		return nil, err
-	}
-	raw, err := os.ReadFile(path)
+	port, secret, err := validatedAPIService(path)
 	if err != nil {
 		return nil, err
 	}
-	var cfg struct {
-		Services []struct {
-			Type, Secret string
-			ListenPort   uint16 `json:"listen_port"`
-		} `json:"services"`
-	}
-	if err := json.Unmarshal(raw, &cfg); err != nil {
-		return nil, err
-	}
-	for _, service := range cfg.Services {
-		if service.Type == "api" {
-			return sbclient.Dial(ctx, fmt.Sprintf("http://127.0.0.1:%d", service.ListenPort), service.Secret)
-		}
-	}
-	return nil, fmt.Errorf("authenticated core API is unavailable")
+	return sbclient.Dial(ctx, fmt.Sprintf("http://127.0.0.1:%d", port), secret)
 }
 
 func (s *Server) control(verb, arguments string) string {

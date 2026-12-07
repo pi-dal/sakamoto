@@ -3,6 +3,7 @@
 package icloud
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -145,8 +146,10 @@ func syncSourcesWithRead(localDir string, cfg *config.Config, cfgPath string, re
 		if err != nil {
 			return nil, err
 		}
-		if err := atomic(groupsPath, []byte(raw)); err != nil {
-			return nil, err
+		if !groupsExist || !bytes.Equal(groupsRaw, []byte(raw)) {
+			if err := atomic(groupsPath, []byte(raw)); err != nil {
+				return nil, err
+			}
 		}
 	}
 	for _, pair := range pairs {
@@ -341,6 +344,9 @@ func saveState(path string, current state) error {
 	b, err := json.MarshalIndent(current, "", "  ")
 	if err != nil {
 		return err
+	}
+	if existing, err := os.ReadFile(path); err == nil && bytes.Equal(existing, b) {
+		return nil
 	}
 	return atomic(path, b)
 }

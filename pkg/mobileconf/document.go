@@ -95,7 +95,13 @@ func (d *Document) AddRule(target, kind, value string) {
 // CheckContent is the content sanity gate shared with the host importer: a
 // BOM is stripped and a Shadowrocket section marker is required.
 func CheckContent(body []byte) (string, error) {
-	text := strings.TrimPrefix(string(body), "\ufeff")
+	return CheckContentString(string(body))
+}
+
+// CheckContentString validates an already-allocated conf string without copying
+// it back into a byte slice.
+func CheckContentString(body string) (string, error) {
+	text := strings.TrimPrefix(body, "\ufeff")
 	if !strings.Contains(text, "[General]") && !strings.Contains(text, "[Rule]") {
 		return "", errors.New("not a Shadowrocket conf (missing [General]/[Rule])")
 	}
@@ -107,7 +113,7 @@ func CheckContent(body []byte) (string, error) {
 // hook. Parsing fails on the first recorded error, mirroring the host
 // importer's behavior of surfacing a single failure for the whole document.
 func ParseDocument(body string, hooks Hooks) (*Document, error) {
-	text, err := CheckContent([]byte(body))
+	text, err := CheckContentString(body)
 	if err != nil {
 		return nil, err
 	}
@@ -118,7 +124,9 @@ func ParseDocument(body string, hooks Hooks) (*Document, error) {
 
 	var add func(line, defaultTarget string)
 	add = func(line, defaultTarget string) {
-		line = commentRe.Split(line, 2)[0]
+		if strings.Contains(line, "//") {
+			line = commentRe.Split(line, 2)[0]
+		}
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "//") || strings.HasPrefix(line, ";") {
 			return

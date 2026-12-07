@@ -126,6 +126,13 @@ func (w *Watcher) proxyLoop(ctx context.Context) {
 	defer ticker.Stop()
 	var lastSync time.Time
 	var lastS3Sync time.Time
+	var cachedCfg *config.Config
+	var cachedMod time.Time
+	var cachedSize int64
+	var lastProxySync time.Time
+	var lastConnected bool
+	var lastProxyKey string
+	var hadProxyCheck bool
 	for {
 		if recovery.Held(filepath.Dir(w.cfgPath)) {
 			select {
@@ -135,7 +142,18 @@ func (w *Watcher) proxyLoop(ctx context.Context) {
 				continue
 			}
 		}
-		cfg, err := config.Load(w.cfgPath)
+		var cfg *config.Config
+		var err error
+		if st, statErr := os.Stat(w.cfgPath); statErr == nil && cachedCfg != nil && st.ModTime().Equal(cachedMod) && st.Size() == cachedSize {
+			cfg = cachedCfg
+		} else {
+			cfg, err = config.Load(w.cfgPath)
+			if err == nil && statErr == nil {
+				cachedCfg = cfg
+				cachedMod = st.ModTime()
+				cachedSize = st.Size()
+			}
+		}
 		if err == nil {
 			if cfg.S3.Enabled && time.Since(lastS3Sync) >= time.Minute {
 				lastS3Sync = time.Now()
@@ -161,16 +179,24 @@ func (w *Watcher) proxyLoop(ctx context.Context) {
 			}
 			status, e := svc.SendTo(filepath.Join(filepath.Dir(w.cfgPath), svc.SockName), "status")
 			connected := e == nil && strings.HasPrefix(status, "connected")
+			proxyKey := fmt.Sprintf("%v|%s|%v|%d", cfg.SystemProxy.Enabled, cfg.SystemProxy.Service, cfg.MixedInbound.Enabled, cfg.MixedInbound.Port)
 			_, beforeErr := os.Stat(stateFile)
-			if err = sysproxy.Sync(stateFile, cfg, connected, sysproxy.Networksetup); err != nil {
-				w.emit("error", "system proxy sync failed: %v", err)
-			} else {
-				_, afterErr := os.Stat(stateFile)
-				if os.IsNotExist(beforeErr) && afterErr == nil {
-					w.emit("info", "system HTTP/HTTPS proxy enabled for browsers on port %d", cfg.MixedInbound.Port)
-				}
-				if beforeErr == nil && os.IsNotExist(afterErr) {
-					w.emit("info", "previous system proxy settings restored")
+			needProxySync := !hadProxyCheck || connected != lastConnected || proxyKey != lastProxyKey || time.Since(lastProxySync) >= 30*time.Second || (!connected && beforeErr == nil)
+			if needProxySync {
+				if err = sysproxy.Sync(stateFile, cfg, connected, sysproxy.Networksetup); err != nil {
+					w.emit("error", "system proxy sync failed: %v", err)
+				} else {
+					hadProxyCheck = true
+					lastConnected = connected
+					lastProxyKey = proxyKey
+					lastProxySync = time.Now()
+					_, afterErr := os.Stat(stateFile)
+					if os.IsNotExist(beforeErr) && afterErr == nil {
+						w.emit("info", "system HTTP/HTTPS proxy enabled for browsers on port %d", cfg.MixedInbound.Port)
+					}
+					if beforeErr == nil && os.IsNotExist(afterErr) {
+						w.emit("info", "previous system proxy settings restored")
+					}
 				}
 			}
 		} else {
@@ -185,14 +211,14 @@ func (w *Watcher) proxyLoop(ctx context.Context) {
 }
 
 func (w *Watcher) runOnce(ctx context.Context) error {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
 	c, err := w.dialFn(ctx)
 	if err != nil {
 		return err
 	}
 	defer c.Close()
 	defer w.apiConnected.Store(false)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	maintenance := time.NewTicker(10 * time.Second)
 	defer maintenance.Stop()
 	w.lastSnap = nil // Never evaluate a stale snapshot from a prior API connection.
@@ -233,44 +259,92 @@ func (w *Watcher) runOnce(ctx context.Context) error {
 			settle.Stop()
 		}
 	}()
+	type testDispatchResult struct {
+		started       int64
+		roundAccepted bool
+		testedTags    []string
+	}
+	testDoneCh := make(chan testDispatchResult, 1)
+	testInFlight := false
 	startTests := func() {
-		// Whole-second native history requires crossing a timestamp boundary
-		// before dispatch, so a previous quick result is not current-round data.
-		boundary := time.Now().Truncate(time.Second).Add(time.Second)
-		timer := time.NewTimer(time.Until(boundary))
-		select {
-		case <-ctx.Done():
-			timer.Stop()
+		if testInFlight {
 			return
-		case <-timer.C:
 		}
-		started = boundary.Unix()
-		roundAccepted = true
+		var tags []string
+		seenTags := map[string]bool{}
 		for _, chain := range w.cfg.Fallbacks {
 			for _, tag := range chain {
-				if recovery.Held(filepath.Dir(w.cfgPath)) {
-					return
-				}
-				testCtx, cancel := context.WithTimeout(ctx, sbclient.URLTestRequestTimeout)
-				err := c.URLTest(testCtx, tag)
-				cancel()
-				if err != nil {
-					roundAccepted = false
-					w.emit("error", "URL test %s request failed: %v", tag, err)
+				if !seenTags[tag] {
+					seenTags[tag] = true
+					tags = append(tags, tag)
 				}
 			}
 		}
-		var testedTags []string
-		for _, chain := range w.cfg.Fallbacks {
-			testedTags = append(testedTags, chain...)
+		if len(tags) == 0 {
+			return
 		}
-		minimumSettle := sbclient.URLTestGroupWait(w.lastSnap.GetGroup(), testedTags)
-		settleDuration := w.cfg.TestSettle
-		if settleDuration < minimumSettle {
-			settleDuration = minimumSettle
-		}
-		settle = time.NewTimer(settleDuration)
-		settleCh = settle.C
+		testInFlight = true
+		cfgDir := filepath.Dir(w.cfgPath)
+		go func(tags []string) {
+			// Whole-second native history requires crossing a timestamp boundary
+			// before dispatch, so a previous quick result is not current-round data.
+			boundary := time.Now().Truncate(time.Second).Add(time.Second)
+			timer := time.NewTimer(time.Until(boundary))
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			res := testDispatchResult{
+				started:       boundary.Unix(),
+				roundAccepted: true,
+				testedTags:    tags,
+			}
+			if recovery.Held(cfgDir) {
+				res.roundAccepted = false
+				select {
+				case testDoneCh <- res:
+				case <-ctx.Done():
+				}
+				return
+			}
+			var wg sync.WaitGroup
+			var failed atomic.Bool
+			sem := make(chan struct{}, 4)
+			for _, tag := range tags {
+				select {
+				case sem <- struct{}{}:
+				case <-ctx.Done():
+					wg.Wait()
+					return
+				}
+				wg.Add(1)
+				go func(tag string) {
+					defer wg.Done()
+					defer func() { <-sem }()
+					if recovery.Held(cfgDir) {
+						failed.Store(true)
+						return
+					}
+					testCtx, cancel := context.WithTimeout(ctx, sbclient.URLTestRequestTimeout)
+					err := c.URLTest(testCtx, tag)
+					cancel()
+					if err != nil {
+						failed.Store(true)
+						if ctx.Err() == nil {
+							w.emit("error", "URL test %s request failed: %v", tag, err)
+						}
+					}
+				}(tag)
+			}
+			wg.Wait()
+			res.roundAccepted = !failed.Load()
+			select {
+			case testDoneCh <- res:
+			case <-ctx.Done():
+			}
+		}(tags)
 	}
 	for {
 		select {
@@ -302,6 +376,8 @@ func (w *Watcher) runOnce(ctx context.Context) error {
 				return fmt.Errorf("auto log stream closed")
 			}
 			if w.experimentEnabled() && entry != nil && !entry.Reset_ {
+				proxyHealthyChecked := false
+				proxyHealthy := false
 				for _, msg := range entry.Messages {
 					if msg.Level != daemon.LogLevel_ERROR && !w.cfg.Experiment.CFRegionBlock {
 						continue
@@ -312,7 +388,11 @@ func (w *Watcher) runOnce(ctx context.Context) error {
 						}
 					}
 					if w.cfg.Experiment.CFRegionBlock {
-						if candidate := tracker.ObserveRegionBlock(msg.Message, time.Now(), w.proxyHealthy()); candidate != nil {
+						if !proxyHealthyChecked {
+							proxyHealthy = w.proxyHealthy()
+							proxyHealthyChecked = true
+						}
+						if candidate := tracker.ObserveRegionBlock(msg.Message, time.Now(), proxyHealthy); candidate != nil {
 							w.considerLearning(ctx, *candidate)
 						}
 					}
@@ -338,17 +418,31 @@ func (w *Watcher) runOnce(ctx context.Context) error {
 				continue
 			}
 			w.cfg = latest
-			decision := recoveryDecision(w.cfg.FallbackEnabled, w.cfg.Fallbacks["MainProxy"], w.lastSnap, settleCh != nil, w.lastRecovery, time.Now())
+			decision := recoveryDecision(w.cfg.FallbackEnabled, w.cfg.Fallbacks["MainProxy"], w.lastSnap, settleCh != nil || testInFlight, w.lastRecovery, time.Now())
 			if decision == "queued" {
 				w.lastRecovery = time.Now()
-				req.reply <- "queued" // Acknowledge before tests block the event loop.
+				req.reply <- "queued"
 				startTests()
 				w.emit("info", "on-demand URL tests queued for MainProxy")
 				continue
 			}
 			req.reply <- decision
+		case res := <-testDoneCh:
+			testInFlight = false
+			started = res.started
+			roundAccepted = res.roundAccepted
+			if recovery.Held(filepath.Dir(w.cfgPath)) {
+				continue
+			}
+			minimumSettle := sbclient.URLTestGroupWait(w.lastSnap.GetGroup(), res.testedTags)
+			settleDuration := w.cfg.TestSettle
+			if settleDuration < minimumSettle {
+				settleDuration = minimumSettle
+			}
+			settle = time.NewTimer(settleDuration)
+			settleCh = settle.C
 		case <-tick.C:
-			if settleCh != nil || w.lastSnap == nil || w.learningBusy.Load() {
+			if settleCh != nil || testInFlight || w.lastSnap == nil || w.learningBusy.Load() {
 				continue
 			}
 			if latest, err := config.Load(w.cfgPath); err == nil {

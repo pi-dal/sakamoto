@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 
 	"github.com/pi-dal/sakamoto/internal/config"
 )
@@ -98,12 +99,37 @@ func buildOutbounds(o Options, cfg *config.Config, hc *http.Client) ([]map[strin
 		return nil, nil, "", nil, readErr
 	}
 	nodes = append(nodes, manualNodes...)
-	for _, s := range cfg.Subscriptions {
-		imported, err := fetchSub(s, hc)
+	if len(cfg.Subscriptions) == 1 {
+		imported, err := fetchSub(cfg.Subscriptions[0], hc)
 		if err != nil {
 			return nil, nil, "", nil, err
 		}
 		nodes = append(nodes, imported...)
+	} else if len(cfg.Subscriptions) > 1 {
+		type subResult struct {
+			nodes []map[string]any
+			err   error
+		}
+		results := make([]subResult, len(cfg.Subscriptions))
+		sem := make(chan struct{}, 4)
+		var wg sync.WaitGroup
+		for i, s := range cfg.Subscriptions {
+			wg.Add(1)
+			sem <- struct{}{}
+			go func(idx int, src config.SubSource) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				imported, err := fetchSub(src, hc)
+				results[idx] = subResult{nodes: imported, err: err}
+			}(i, s)
+		}
+		wg.Wait()
+		for _, res := range results {
+			if res.err != nil {
+				return nil, nil, "", nil, res.err
+			}
+			nodes = append(nodes, res.nodes...)
+		}
 	}
 	seen := map[string]bool{}
 	dedup := nodes[:0]

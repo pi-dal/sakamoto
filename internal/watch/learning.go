@@ -1,6 +1,7 @@
 package watch
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
@@ -165,7 +166,7 @@ func (w *Watcher) learnCandidate(ctx context.Context, candidate experiment.Candi
 		return
 	}
 	current, err := os.ReadFile(filepath.Join(dir, "config.json"))
-	if err != nil || string(current) != string(raw) {
+	if err != nil || !bytes.Equal(current, raw) {
 		result.Detail = "configuration changed during verification; retry on fresh evidence"
 		return
 	}
@@ -192,7 +193,7 @@ func (w *Watcher) learnCandidate(ctx context.Context, candidate experiment.Candi
 	current, readErr := os.ReadFile(filepath.Join(dir, "config.json"))
 	afterEpoch, epochErr := w.learningCoreEpoch(ctx)
 	latest, loadErr := config.Load(w.cfgPath)
-	if verified && !recovery.Held(dir) && probeCtx.Err() == nil && readErr == nil && string(current) == string(raw) && epochErr == nil && afterEpoch.Equal(epoch) && loadErr == nil && candidateEnabled(latest, candidate) {
+	if verified && !recovery.Held(dir) && probeCtx.Err() == nil && readErr == nil && bytes.Equal(current, raw) && epochErr == nil && afterEpoch.Equal(epoch) && loadErr == nil && candidateEnabled(latest, candidate) {
 		if err = experiment.CommitLiveRules(dir, next); err == nil {
 			result.State = "verified"
 			result.Detail = "direct checks failed; target verified after live rule update; core and existing connections retained"

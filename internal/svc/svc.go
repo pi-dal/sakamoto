@@ -188,11 +188,17 @@ func (s *Server) monitorVPNConflict(ctx context.Context) {
 			return
 		case <-ticker.C:
 		}
+		s.mu.Lock()
+		running := s.runningLocked()
+		s.mu.Unlock()
+		if !running {
+			continue
+		}
 		if !s.vpnConnected() {
 			continue
 		}
 		s.mu.Lock()
-		running := s.runningLocked()
+		running = s.runningLocked()
 		s.mu.Unlock()
 		if running {
 			s.appendLog("Shadowrocket VPN connected; stopping sing-box to avoid two active TUNs")
@@ -268,7 +274,10 @@ func (s *Server) appendLog(l string) {
 	defer s.mu.Unlock()
 	s.logs = append(s.logs, fmt.Sprintf("[%s] %s", time.Now().Format("15:04:05"), l))
 	if len(s.logs) > 200 {
-		s.logs = s.logs[len(s.logs)-200:]
+		excess := len(s.logs) - 200
+		copy(s.logs, s.logs[excess:])
+		clear(s.logs[200:])
+		s.logs = s.logs[:200]
 	}
 }
 
@@ -278,7 +287,9 @@ func (s *Server) lastLogs(n int) []string {
 	if len(s.logs) < n {
 		return append([]string{}, s.logs...)
 	}
-	return s.logs[len(s.logs)-n:]
+	out := make([]string, n)
+	copy(out, s.logs[len(s.logs)-n:])
+	return out
 }
 
 func shadowrocketVPNConnected() bool {
@@ -517,40 +528,49 @@ func protectedExecutable(path string) bool {
 // validateAPIService fails closed before a root child could expose an API with
 // a placeholder secret, a LAN listener, or a browser dashboard.
 func validateAPIService(path string) error {
+	_, _, err := validatedAPIService(path)
+	return err
+}
+
+func validatedAPIService(path string) (uint16, string, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
-		return err
+		return 0, "", err
 	}
 	var c struct {
 		Services []struct {
-			Type      string `json:"type"`
-			Listen    string `json:"listen"`
-			Secret    string `json:"secret"`
-			Dashboard struct {
+			Type       string `json:"type"`
+			Listen     string `json:"listen"`
+			ListenPort uint16 `json:"listen_port"`
+			Secret     string `json:"secret"`
+			Dashboard  struct {
 				Enabled bool `json:"enabled"`
 			} `json:"dashboard"`
 		} `json:"services"`
 	}
 	if err := json.Unmarshal(b, &c); err != nil {
-		return err
+		return 0, "", err
 	}
 	count := 0
+	var port uint16
+	var secret string
 	for _, s := range c.Services {
 		if s.Type != "api" {
 			continue
 		}
 		count++
 		if s.Listen != "127.0.0.1" || s.Dashboard.Enabled {
-			return fmt.Errorf("API must listen on loopback without dashboard; run sakamoto rotate-api")
+			return 0, "", fmt.Errorf("API must listen on loopback without dashboard; run sakamoto rotate-api")
 		}
 		if err := config.ValidateAPISecret(s.Secret); err != nil {
-			return err
+			return 0, "", err
 		}
+		port, secret = s.ListenPort, s.Secret
 	}
 	if count != 1 {
-		return fmt.Errorf("exactly one authenticated API service required")
+		return 0, "", fmt.Errorf("exactly one authenticated API service required")
 	}
-	return nil
+	return port, secret, nil
 }
 
 // waitLoop restarts unexpected exits with backoff; intentional stops are excluded.
