@@ -15,16 +15,15 @@ private struct ProxyChainEditor: View {
     @State private var settings = ProxyChainSettings()
     @State private var exitLink = ""
     @State private var notice: String?
-    private var outbounds: [[String: Any]] {
-        ((try? JSONSerialization.jsonObject(with: Data(store.content.utf8))) as? [String: Any])?["outbounds"] as? [[String: Any]] ?? []
-    }
-    private var upstreamTags: [String] {
-        outbounds.compactMap { row in
-            guard !["direct", "block", "dns"].contains(row["type"] as? String ?? ""), let tag = row["tag"] as? String, tag != settings.exit else { return nil }
+    private static let nonUpstreamTypes: Set<String> = ["direct", "block", "dns"]
+
+    var body: some View {
+        let outbounds = (((try? JSONSerialization.jsonObject(with: Data(store.content.utf8))) as? [String: Any])?["outbounds"] as? [[String: Any]]) ?? []
+        let upstreamTags = outbounds.compactMap { row -> String? in
+            guard !Self.nonUpstreamTypes.contains(row["type"] as? String ?? ""), let tag = row["tag"] as? String, tag != settings.exit else { return nil }
             return tag
         }
-    }
-    var body: some View {
+        let exitTags = outbounds.filter { ProxyChainSettings.isChainable($0) }.compactMap { $0["tag"] as? String }
         Form {
             if upstreamTags.isEmpty {
                 Section { Text("Add an upstream node or subscription in Config → Nodes & sources, then generate the configuration.").font(.footnote) }
@@ -37,7 +36,7 @@ private struct ProxyChainEditor: View {
                 }.accessibilityIdentifier("ChainUpstream")
                 Picker("Exit node", selection: $settings.exit) {
                     Text("Choose exit").tag("")
-                    ForEach(outbounds.filter { ProxyChainSettings.isChainable($0) }.compactMap { $0["tag"] as? String }, id: \.self) { Text($0).tag($0) }
+                    ForEach(exitTags, id: \.self) { Text($0).tag($0) }
                 }.accessibilityIdentifier("ChainExit")
                 Text("Device → \(settings.upstream.isEmpty ? "upstream" : settings.upstream) → \(settings.exit.isEmpty ? "exit node" : settings.exit) → website")
                     .font(.footnote).foregroundStyle(.secondary)

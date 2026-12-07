@@ -360,11 +360,12 @@ final class ConfigStore: ObservableObject {
             if newEntry, let stagedManifest { try FileManager.default.removeItem(at: stagedManifest.target) }
             throw error
         }
+        let groupDefaults = UserDefaults(suiteName: SystemSurfaceStore.groupIdentifier)
         for profile in candidates {
-            UserDefaults(suiteName: SystemSurfaceStore.groupIdentifier)?.set(profile.id != selection || profile.sourcesChanged || profile.pendingApply != false, forKey: "sakamoto.experiment.pause." + profile.id)
+            groupDefaults?.set(profile.id != selection || profile.sourcesChanged || profile.pendingApply != false, forKey: "sakamoto.experiment.pause." + profile.id)
         }
         let selectedProfile = candidates.first { $0.id == selection }
-        UserDefaults(suiteName: SystemSurfaceStore.groupIdentifier)?.set(
+        groupDefaults?.set(
             selectedProfile == nil || selectedProfile?.sourcesChanged == true || selectedProfile?.pendingApply != false,
             forKey: "sakamoto.profile.requiresApply"
         )

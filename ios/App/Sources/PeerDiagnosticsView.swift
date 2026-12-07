@@ -93,12 +93,14 @@ struct PeerDiagnosticsView: View {
 
     private func cancel() { controller.cancelTCP(endpointTag: endpoint.endpointTag, peerID: peer.stableID) }
 
+    private static let isoFormatter = ISO8601DateFormatter()
+
     private func report(_ result: TCPConnectivityProbe.Outcome) -> String {
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown"
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown"
         var text = "sakamoto iOS \(version) (\(build))\nOS: \(ProcessInfo.processInfo.operatingSystemVersionString)\nEndpoint: \(endpoint.endpointTag)\nPeer: \(peer.displayName)\n" + result.report
         if let ping = controller.pingResult(endpointTag: endpoint.endpointTag, peerID: peer.stableID) {
-            text += "\nSeparate endpoint ping to \(ping.targetIP ?? "unknown target") at \(ISO8601DateFormatter().string(from: ping.measuredAt)): " + (ping.error ?? "\(ping.latencyMS ?? 0) ms · \(ping.pathDescription)")
+            text += "\nSeparate endpoint ping to \(ping.targetIP ?? "unknown target") at \(Self.isoFormatter.string(from: ping.measuredAt)): " + (ping.error ?? "\(ping.latencyMS ?? 0) ms · \(ping.pathDescription)")
         }
         return text
     }

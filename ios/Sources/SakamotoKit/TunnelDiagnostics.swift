@@ -23,12 +23,18 @@ public enum TunnelDiagnostics {
     private static let profileReadKey = "sakamoto.tunnel.lastControlProfileRead"
     private static let historyKeys = ["sakamoto.tunnel.providerEvents", "sakamoto.tunnel.appEvents"]
     private static let historyLock = NSLock()
-    private static var defaults: UserDefaults? {
+    private static let defaults: UserDefaults? = {
         guard let group = Bundle.main.object(forInfoDictionaryKey: "SakamotoAppGroupIdentifier") as? String else { return nil }
         return UserDefaults(suiteName: group)
-    }
+    }()
+    private static let urlRegex = try? NSRegularExpression(pattern: #"[a-zA-Z][a-zA-Z0-9+.-]*://[^\s\"']+"#)
     public static func sanitized(_ message: String) -> String {
-        String(message.replacingOccurrences(of: #"[a-zA-Z][a-zA-Z0-9+.-]*://[^\s\"']+"#, with: "[redacted URL]", options: .regularExpression).prefix(600))
+        guard message.contains("://"), let regex = urlRegex else {
+            return String(message.prefix(600))
+        }
+        let range = NSRange(message.startIndex..., in: message)
+        let redacted = regex.stringByReplacingMatches(in: message, options: [], range: range, withTemplate: "[redacted URL]")
+        return String(redacted.prefix(600))
     }
     public static func record(stage: String, error: Error, defaults override: UserDefaults? = nil) {
         let store = override ?? defaults

@@ -12,6 +12,7 @@ struct ExperimentView: View {
 }
 
 private struct ProfileExperimentView: View {
+    @Environment(\.scenePhase) private var scenePhase
     @ObservedObject var model: SettingsModel
     let profileID: String?
     @State private var settings = ExperimentSettings()
@@ -144,7 +145,8 @@ private struct ProfileExperimentView: View {
         }
         .sakamotoInspectTag("ExperimentView")
         .onAppear { loadSettings() }
-        .task {
+        .task(id: scenePhase) {
+            guard scenePhase == .active else { return }
             model.activate()
             while !Task.isCancelled {
                 readRuntime()

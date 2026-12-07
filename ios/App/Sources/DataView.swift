@@ -202,13 +202,15 @@ struct DataView: View {
 
     @ViewBuilder
     private var connectionsSection: some View {
+        let filtered = filteredConnections
+        let visible = showAllConnections ? filtered : Array(filtered.prefix(DataModel.visibleConnectionRows))
         Section {
             if model.connections.isEmpty {
                 Text("No recent connections")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
-            ForEach(visibleConnections) { record in
+            ForEach(visible) { record in
                 Button {
                     model.selectedConnID = record.id
                     showConnectionDetails = true
@@ -235,8 +237,8 @@ struct DataView: View {
                 }
                 .buttonStyle(.plain)
             }
-            if !showAllConnections && filteredConnections.count > DataModel.visibleConnectionRows {
-                Button("Show all \(filteredConnections.count) connections") { showAllConnections = true }
+            if !showAllConnections && filtered.count > DataModel.visibleConnectionRows {
+                Button("Show all \(filtered.count) connections") { showAllConnections = true }
             }
         } header: {
             Text("Recent connections")
@@ -254,11 +256,13 @@ struct DataView: View {
     }
 
     private var filteredConnections: [ConnectionRecord] {
-        model.connections.filter { connectionQuery.isEmpty || [$0.displayName, $0.destination, $0.rule, $0.outbound].contains { $0.localizedCaseInsensitiveContains(connectionQuery) } }
-    }
-
-    private var visibleConnections: [ConnectionRecord] {
-        showAllConnections ? filteredConnections : Array(filteredConnections.prefix(DataModel.visibleConnectionRows))
+        guard !connectionQuery.isEmpty else { return model.connections }
+        return model.connections.filter {
+            $0.displayName.localizedCaseInsensitiveContains(connectionQuery) ||
+            $0.destination.localizedCaseInsensitiveContains(connectionQuery) ||
+            $0.rule.localizedCaseInsensitiveContains(connectionQuery) ||
+            $0.outbound.localizedCaseInsensitiveContains(connectionQuery)
+        }
     }
 
     @ViewBuilder

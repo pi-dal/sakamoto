@@ -32,11 +32,12 @@ struct ConfSourceView: View {
 struct RoutingRulesView<Overrides: View>: View {
     @ObservedObject var store: ConfigStore
     @ViewBuilder let overrides: () -> Overrides
-    private var root: [String: Any] {
-        let config = (try? store.selectedProfile?.proxyChain?.applying(to: store.content)) ?? store.content
-        return ((try? JSONSerialization.jsonObject(with: Data(config.utf8))) as? [String: Any]) ?? [:]
-    }
     var body: some View {
+        let config = (try? store.selectedProfile?.proxyChain?.applying(to: store.content)) ?? store.content
+        let root = ((try? JSONSerialization.jsonObject(with: Data(config.utf8))) as? [String: Any]) ?? [:]
+        let route = root["route"] as? [String: Any] ?? [:]
+        let rules = route["rules"] as? [[String: Any]] ?? []
+        let sets = route["rule_set"] as? [[String: Any]] ?? []
         List {
             Section {
                 NavigationLink("Edit custom overrides", destination: overrides)
@@ -51,8 +52,6 @@ struct RoutingRulesView<Overrides: View>: View {
                 }
             }
             Section {
-                let route = root["route"] as? [String: Any] ?? [:]
-                let rules = route["rules"] as? [[String: Any]] ?? []
                 LabeledRow("Unmatched traffic", route["final"] as? String ?? "Core default")
                 ForEach(Array(rules.enumerated()), id: \.offset) { index, rule in
                     VStack(alignment: .leading, spacing: 4) {
@@ -64,7 +63,6 @@ struct RoutingRulesView<Overrides: View>: View {
             } header: { Text("Generated routing rules") }
             footer: { Text("Saved configuration, in matching order. Apply changes to use it. Data shows the running VPN's reported matches.") }
             Section("Compiled rule sets") {
-                let sets = (root["route"] as? [String: Any])?["rule_set"] as? [[String: Any]] ?? []
                 ForEach(sets.compactMap { $0["tag"] as? String }, id: \.self) { tag in
                     let set = sets.first { $0["tag"] as? String == tag }
                     let key = "rules/" + URL(fileURLWithPath: set?["path"] as? String ?? "").lastPathComponent

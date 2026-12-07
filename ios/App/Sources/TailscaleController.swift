@@ -209,13 +209,25 @@ final class TailscaleController: ObservableObject {
         let requestID = UUID()
         pingRequests[key] = requestID
         pingResults.removeValue(forKey: key)
-        let handler = PingHandler(controller: self, key: key, requestID: requestID, attachmentID: attachmentID, targetIP: address)
+        let (signal, continuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let handler = PingHandler(controller: self, key: key, requestID: requestID, attachmentID: attachmentID, targetIP: address) {
+            continuation.yield(())
+            continuation.finish()
+        }
         await run { (client: LibboxCommandClient) in
-            // The session reports once through the handler and is closed
-            // below after a bounded wait (a one-shot probe, not a stream).
+            // The session reports once through the handler and is closed as soon
+            // as the first result/error arrives or the 5s budget expires.
             let session = try client.startTailscalePing(endpointTag, peerIP: address, handler: handler)
-            defer { try? session.close() }
-            try await Task.sleep(nanoseconds: 5 * NSEC_PER_SEC)
+            defer {
+                continuation.finish()
+                try? session.close()
+            }
+            let timeout = Task {
+                try? await Task.sleep(nanoseconds: 5 * NSEC_PER_SEC)
+                continuation.finish()
+            }
+            defer { timeout.cancel() }
+            for await _ in signal { break }
         }
     }
 
@@ -352,10 +364,11 @@ private final class PingHandler: NSObject, LibboxTailscalePingHandlerProtocol {
     private let requestID: UUID
     private let attachmentID: UUID
     private let targetIP: String
+    private let onDone: @Sendable () -> Void
 
-    init(controller: TailscaleController, key: String, requestID: UUID, attachmentID: UUID, targetIP: String) {
+    init(controller: TailscaleController, key: String, requestID: UUID, attachmentID: UUID, targetIP: String, onDone: @escaping @Sendable () -> Void) {
         self.controller = controller
-        self.key = key; self.requestID = requestID; self.attachmentID = attachmentID; self.targetIP = targetIP
+        self.key = key; self.requestID = requestID; self.attachmentID = attachmentID; self.targetIP = targetIP; self.onDone = onDone
     }
 
     func onPingResult(_ result: LibboxTailscalePingResult?) {
@@ -369,9 +382,11 @@ private final class PingHandler: NSObject, LibboxTailscalePingHandlerProtocol {
                 : result.derpRegionCode,
             error: result.error.isEmpty ? nil : result.error, targetIP: targetIP
         )
+        let finish = onDone
         Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self else { finish(); return }
             self.controller?.recordPingResult(key: self.key, requestID: self.requestID, attachmentID: self.attachmentID, outcome: outcome)
+            finish()
         }
     }
 
@@ -379,9 +394,11 @@ private final class PingHandler: NSObject, LibboxTailscalePingHandlerProtocol {
         let outcome = TailscaleController.TailscalePingOutcome(
             latencyMS: nil, isDirect: nil, viaRelay: nil, derpRegion: nil, error: message, targetIP: targetIP
         )
+        let finish = onDone
         Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self else { finish(); return }
             self.controller?.recordPingResult(key: self.key, requestID: self.requestID, attachmentID: self.attachmentID, outcome: outcome)
+            finish()
         }
     }
 }

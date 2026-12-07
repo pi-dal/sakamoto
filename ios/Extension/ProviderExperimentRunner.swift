@@ -42,8 +42,9 @@ final class ProviderExperimentRunner {
     private var firstLogs = true
     private var roundAt = Date.distantPast
     private var recovery = ExperimentRecovery()
+    private let groupDefaults = UserDefaults(suiteName: SystemSurfaceStore.groupIdentifier)
     private func editsPending() -> Bool {
-        UserDefaults(suiteName: SystemSurfaceStore.groupIdentifier)?.bool(forKey: "sakamoto.experiment.pause." + profileID) == true
+        groupDefaults?.bool(forKey: "sakamoto.experiment.pause." + profileID) == true
     }
     private var state: ExperimentRuntimeState
     struct RecoveryCommands {
@@ -131,6 +132,16 @@ final class ProviderExperimentRunner {
     private var observesEvidence: Bool { settings.learningEnabled && !memoryPressure }
     private var observationStatus: String {
         settings.learningEnabled && memoryPressure ? "Learning paused under memory pressure; fallback monitoring continues" : "Monitoring while VPN runs"
+    }
+
+    func pauseForSleep() {
+        probeWake?.cancel()
+        probeWake = nil
+    }
+
+    func resumeFromWake() {
+        guard !stopped, monitor != nil else { return }
+        scheduleWake()
     }
 
     private func attachClient() {

@@ -62,6 +62,8 @@ final class HomeModel: ObservableObject {
     private var observationStarted = false
     private var stateReadID: UInt64 = 0
     private var lastSurface: SystemSurfaceSnapshot?
+    private var lastWidgetReloadAt = Date.distantPast
+    private var trailingWidgetReloadTask: Task<Void, Never>?
     private var measuredNode = ""
     private var measuredLatency: Int32?
     private var measuredAt: Date?
@@ -479,17 +481,40 @@ final class HomeModel: ObservableObject {
         let snapshot = SystemSurfaceSnapshot(serviceState: serviceState, phase: phase,
             selectedNode: node, routingMode: routingMode?.rawValue ?? "", latencyMS: latency,
             measuredAt: measuredAt, updatedAt: verifiedAt ?? Date())
-        if let previous = lastSurface,
+        let previous = lastSurface
+        if let previous,
            previous.serviceState == snapshot.serviceState && previous.phase == snapshot.phase &&
            previous.selectedNode == snapshot.selectedNode && previous.routingMode == snapshot.routingMode &&
            previous.latencyMS == snapshot.latencyMS && previous.measuredAt == snapshot.measuredAt &&
            previous.updatedAt == snapshot.updatedAt { return }
+        let semanticChanged = previous == nil ||
+            previous?.serviceState != snapshot.serviceState ||
+            previous?.phase != snapshot.phase ||
+            previous?.selectedNode != snapshot.selectedNode ||
+            previous?.routingMode != snapshot.routingMode
         lastSurface = snapshot
         SystemSurfaceStore.write(snapshot)
-        SystemSurfaceReload.reload()
+        let now = Date()
+        let elapsed = now.timeIntervalSince(lastWidgetReloadAt)
+        if semanticChanged || elapsed >= 5 {
+            trailingWidgetReloadTask?.cancel()
+            trailingWidgetReloadTask = nil
+            lastWidgetReloadAt = now
+            SystemSurfaceReload.reload()
+        } else if trailingWidgetReloadTask == nil {
+            let remaining = max(0.1, 5.0 - elapsed)
+            trailingWidgetReloadTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000))
+                guard let self, !Task.isCancelled else { return }
+                self.trailingWidgetReloadTask = nil
+                self.lastWidgetReloadAt = Date()
+                SystemSurfaceReload.reload()
+            }
+        }
     }
 
     deinit {
+        trailingWidgetReloadTask?.cancel()
         probeTask?.cancel()
         channelTask?.cancel()
         groupsTask?.cancel()

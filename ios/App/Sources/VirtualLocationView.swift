@@ -365,7 +365,8 @@ struct VirtualLocationView: View {
             }.id("position")
             Section {
                 Button { openRouteMap() } label: { Label(model.routeText.isEmpty ? "Create route on map" : "Edit route on map", systemImage: "point.topleft.down.to.point.bottomright.curvepath") }
-                if !model.mapRoutePoints.isEmpty { Text("\(model.mapRoutePoints.count) stops · \(String(format: "%.2f", zip(model.mapRoutePoints, model.mapRoutePoints.dropFirst()).reduce(0) { $0 + $1.0.distance(to: $1.1) } / 1000)) km").font(.footnote).foregroundStyle(.secondary) }
+                let routePoints = model.mapRoutePoints
+                if !routePoints.isEmpty { Text("\(routePoints.count) stops · \(String(format: "%.2f", zip(routePoints, routePoints.dropFirst()).reduce(0) { $0 + $1.0.distance(to: $1.1) } / 1000)) km").font(.footnote).foregroundStyle(.secondary) }
                 DisclosureGroup("Advanced route coordinates · WGS84") {
                     TextField("Route points", text: $model.routeText, axis: .vertical)
                         .lineLimit(3...8).autocorrectionDisabled().textInputAutocapitalization(.never)
@@ -437,7 +438,8 @@ struct VirtualLocationView: View {
             Button("Save") { model.saveFavorite(name: favoriteName) }
             Button("Cancel", role: .cancel) {}
         }
-        .task(id: model.settings.route?.id) {
+        .task(id: "\(model.settings.route?.id.uuidString ?? "none")-\(scenePhase)") {
+            guard scenePhase == .active else { return }
             repeat {
                 await model.refresh()
                 guard model.snapshot.route != nil else { return }

@@ -59,6 +59,7 @@ final class LibboxCoreCommanding: CoreCommanding, @unchecked Sendable {
     private var pendingTests: [String: Int64] = [:]
     private var failedTests: [String: Int64] = [:]
     private var measurementTimes: [String: Int64] = [:]
+    private var testSignals: [String: [UUID: AsyncStream<Void>.Continuation]] = [:]
     private var connectionTable = ConnectionTable()
     private var logBuffer = LogBuffer()
 
@@ -293,8 +294,11 @@ final class LibboxCoreCommanding: CoreCommanding, @unchecked Sendable {
     }
 
     private func failNodeTest(_ tag: String) {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
         failedTests[tag] = pendingTests.removeValue(forKey: tag) ?? measurementTimes[tag] ?? 0
+        let waiters = testSignals.removeValue(forKey: tag)
+        lock.unlock()
+        waiters?.values.forEach { $0.finish() }
     }
 
     private func freshTestDelay(_ tag: String) -> UInt64 {
@@ -310,15 +314,33 @@ final class LibboxCoreCommanding: CoreCommanding, @unchecked Sendable {
         let client = try requireClient()
         let delay = freshTestDelay(outboundTag)
         if delay > 0 { try await Task.sleep(nanoseconds: delay) }
-        beginNodeTest(outboundTag)
+        let token = UUID()
+        let (signal, continuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        lock.lock()
+        pendingTests[outboundTag] = measurementTimes[outboundTag] ?? 0
+        failedTests.removeValue(forKey: outboundTag)
+        testSignals[outboundTag, default: [:]][token] = continuation
+        lock.unlock()
+        defer {
+            lock.lock()
+            testSignals[outboundTag]?.removeValue(forKey: token)
+            if testSignals[outboundTag]?.isEmpty == true { testSignals.removeValue(forKey: outboundTag) }
+            lock.unlock()
+            continuation.finish()
+        }
         do {
             try await runOffMain { try client.urlTest(outboundTag) }
-            // The RPC only queues a measurement. Hold the batch slot until
-            // the authoritative group stream reports a newer measurement.
-            for _ in 0..<80 {
-                try await Task.sleep(nanoseconds: 250_000_000)
+            if try !nodeTestPending(outboundTag) { return }
+            let timeout = Task {
+                try? await Task.sleep(nanoseconds: 20 * NSEC_PER_SEC)
+                continuation.finish()
+            }
+            defer { timeout.cancel() }
+            for await _ in signal {
                 if try !nodeTestPending(outboundTag) { return }
             }
+            try Task.checkCancellation()
+            if try !nodeTestPending(outboundTag) { return }
             throw CommandChannelError.testTimedOut
         } catch {
             failNodeTest(outboundTag)
@@ -390,7 +412,12 @@ final class LibboxCoreCommanding: CoreCommanding, @unchecked Sendable {
             lastConnectError = message
         }
         if wasActive { availabilityBroadcaster.yield(false) }
+        let droppedWaiters = testSignals
+        testSignals.removeAll()
         lock.unlock()
+        for group in droppedWaiters.values {
+            for c in group.values { c.finish() }
+        }
         // Each dial gets a new handler: canceled streams from the previous
         // connection cannot report a drop against the new connection.
         Task.detached(priority: .utility) { try? old?.disconnect(); try? details?.disconnect() }
@@ -466,14 +493,17 @@ final class LibboxCoreCommanding: CoreCommanding, @unchecked Sendable {
                         guard clientHandler === source, desiredRunning, foreground else { lock.unlock(); return }
                         // A fresh delay result retires the pending test: the
                         // stream is authoritative once it reports.
+                        var completedWaiters: [UUID: AsyncStream<Void>.Continuation]? = nil
                         if let previous = pendingTests[item.tag], item.urlTestTime > previous {
                             pendingTests.removeValue(forKey: item.tag)
+                            completedWaiters = testSignals.removeValue(forKey: item.tag)
                         }
                         if let failedAt = failedTests[item.tag], item.urlTestTime > failedAt { failedTests.removeValue(forKey: item.tag) }
                         measurementTimes[item.tag] = max(measurementTimes[item.tag] ?? 0, item.urlTestTime)
                         let isPending = pendingTests[item.tag] != nil
                         let delay: Int32 = failedTests[item.tag] != nil ? -1 : item.urlTestDelay
                         lock.unlock()
+                        completedWaiters?.values.forEach { $0.yield(()); $0.finish() }
                         let statusString = MobilecoreNodeStatus(delay, isPending)
                         let status = NodeStatus(
                             rawValue: statusString ?? NodeStatus.untested.rawValue

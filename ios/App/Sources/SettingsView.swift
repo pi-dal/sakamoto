@@ -23,6 +23,7 @@ final class SettingsModel: ObservableObject {
 
     private var tasks: [Task<Void, Never>] = []
     private var storeUpdates: AnyCancellable?
+    private var lastParsedContent: String?
 
     init(store: ConfigStore, tunnel: TunnelControlling, commanding: CoreCommanding?) {
         self.store = store
@@ -30,7 +31,11 @@ final class SettingsModel: ObservableObject {
         self.commanding = commanding
         refreshSemantics()
         storeUpdates = store.objectWillChange.sink { [weak self] _ in
-            Task { @MainActor [weak self] in self?.refreshSemantics() }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.objectWillChange.send()
+                self.refreshSemantics()
+            }
         }
     }
 
@@ -50,12 +55,15 @@ final class SettingsModel: ObservableObject {
     // MARK: Read-only view of the saved config
 
     func refreshSemantics() {
-        if store.content.isEmpty {
+        let current = store.content
+        if lastParsedContent == current { return }
+        lastParsedContent = current
+        if current.isEmpty {
             semantics = nil
             parseError = "no saved configuration — add sources and Generate in Config"
             return
         }
-        guard let parsed = ConfigSemanticsReader.read(store.content) else {
+        guard let parsed = ConfigSemanticsReader.read(current) else {
             semantics = nil
             parseError = "saved config is not valid JSON — fix it in Config"
             return

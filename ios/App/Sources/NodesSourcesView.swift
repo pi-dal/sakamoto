@@ -13,21 +13,44 @@ struct NodesSourcesView: View {
         let profileID: String?
         var name: String { node?.tag ?? source?.name ?? "" }
     }
-    private var savedNodes: [[String: Any]] {
-        ProxyGroupEditing.outbounds(model.store.content).filter {
-            !["selector", "urltest", "direct", "block", "dns"].contains($0["type"] as? String ?? "")
+    private static let structuralOutboundTypes: Set<String> = ["selector", "urltest", "direct", "block", "dns"]
+
+    private func buildNodeIndex() -> (saved: [[String: Any]], editableByTag: [String: [String: Any]]) {
+        let allOutbounds = ProxyGroupEditing.outbounds(model.store.content)
+        let saved = allOutbounds.filter { !Self.structuralOutboundTypes.contains($0["type"] as? String ?? "") }
+        var manualTagCounts: [String: Int] = [:]
+        for node in model.store.nodesSources.nodes {
+            manualTagCounts[node.tag, default: 0] += 1
         }
+        var allByTag: [String: [String: Any]] = [:]
+        for row in allOutbounds {
+            if let tag = row["tag"] as? String, allByTag[tag] == nil {
+                allByTag[tag] = row
+            }
+        }
+        let overrides = model.store.selectedProfile?.nodeOverrides
+        var editableByTag: [String: [String: Any]] = [:]
+        for node in model.store.nodesSources.nodes {
+            if let json = overrides?[node.tag],
+               let row = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any] {
+                editableByTag[node.tag] = row
+            } else if manualTagCounts[node.tag] == 1, let row = allByTag[node.tag] {
+                editableByTag[node.tag] = row
+            }
+        }
+        return (saved, editableByTag)
     }
-    private var filteredNodes: [StagedNode] {
+
+    var body: some View {
+        let index = buildNodeIndex()
+        let savedNodes = index.saved
+        let editableByTag = index.editableByTag
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return model.store.nodesSources.nodes }
-        return model.store.nodesSources.nodes.filter { node in
-            let row = model.store.editableSourceNode(node)
+        let filteredNodes: [StagedNode] = query.isEmpty ? model.store.nodesSources.nodes : model.store.nodesSources.nodes.filter { node in
+            let row = editableByTag[node.tag]
             let values = [node.tag, node.server, row?["tag"] as? String, row?["server"] as? String].compactMap { $0 }
             return values.contains { $0.localizedCaseInsensitiveContains(query) }
         }
-    }
-    var body: some View {
         List {
             Section {
                 if filteredNodes.isEmpty {
@@ -38,16 +61,16 @@ struct NodesSourcesView: View {
                     )
                 }
                 ForEach(filteredNodes) { node in
+                    let row = editableByTag[node.tag]
                     HStack {
                         NavigationLink {
-                            if let row = model.store.editableSourceNode(node), let tag = row["tag"] as? String {
+                            if let row, let tag = row["tag"] as? String {
                                 SavedNodeEditor(store: model.store, tag: tag)
                             } else {
                                 SourceNodeForm(model: model, original: node)
                             }
                         } label: {
                             VStack(alignment: .leading, spacing: 4) {
-                                let row = model.store.editableSourceNode(node)
                                 Text(row?["tag"] as? String ?? node.tag)
                                 Text("\(node.type) · \(row?["server"] as? String ?? node.server)").font(.caption).foregroundStyle(.secondary)
                             }

@@ -108,6 +108,9 @@ struct IOSUpdateService: IOSUpdateChecking {
         guard (200...299).contains(http.statusCode) else { throw UpdateError.http(http.statusCode) }
         guard let final = http.url, final.scheme == "https", ["api.github.com", "itunes.apple.com"].contains(final.host ?? "") else { throw UpdateError.invalidResponse }
         var data = Data()
+        if http.expectedContentLength > 0 && http.expectedContentLength <= 2_097_152 {
+            data.reserveCapacity(Int(http.expectedContentLength))
+        }
         for try await byte in bytes {
             guard data.count < 2_097_152 else { throw UpdateError.invalidResponse }
             data.append(byte)
