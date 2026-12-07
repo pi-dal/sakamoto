@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -207,6 +208,9 @@ func (m *model) rightClick(x, y int) {
 	m.menuRow = -1
 }
 func (m *model) hovered(action string, index int) bool {
+	if m.hoverY < 0 {
+		return false
+	}
 	for _, h := range m.prevHits {
 		if h.action == action && h.index == index && m.hoverY == h.y && m.hoverX >= h.x0 && m.hoverX < h.x1 {
 			return true
@@ -497,8 +501,7 @@ func (m *model) toggleConnection() tea.Cmd {
 	if m.serviceState == "connected" {
 		cmd = "disconnect"
 	}
-	if cmd == "connect" && (m.shadowrocket || shadowrocketVPNConnected()) {
-		m.shadowrocket = true
+	if cmd == "connect" && m.shadowrocket {
 		m.notice = "Shadowrocket VPN is still connected; disconnect it before clicking Connect"
 		return nil
 	}
@@ -506,6 +509,9 @@ func (m *model) toggleConnection() tea.Cmd {
 	path := m.cfgPath
 	return func() tea.Msg {
 		if cmd == "connect" {
+			if shadowrocketVPNConnected() {
+				return actionMsg{text: "Shadowrocket VPN is still connected; disconnect it before clicking Connect"}
+			}
 			out, rotated, err := security.ConnectWithPending(path)
 			return actionMsg{text: strings.TrimSpace(out), err: err, apiRotated: rotated}
 		}
@@ -582,18 +588,30 @@ func (m *model) testAll() tea.Cmd {
 	c := m.conn
 	return func() tea.Msg {
 		errors := map[string]error{}
+		var errMu sync.Mutex
 		if delay := time.Until(batch.start); delay > 0 {
 			time.Sleep(delay)
 		}
+		const maxConcurrentTests = 8
+		sem := make(chan struct{}, maxConcurrentTests)
+		var wg sync.WaitGroup
 		for _, tag := range batch.tags {
-			ctx, cancel := context.WithTimeout(context.Background(), sbclient.URLTestRequestTimeout)
-			err := c.URLTest(ctx, tag)
-			cancel()
-			if err != nil {
-				errors[tag] = err
-			}
-			time.Sleep(40 * time.Millisecond) // Avoid hitting every node and test URL simultaneously.
+			wg.Add(1)
+			sem <- struct{}{}
+			go func(tag string) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				ctx, cancel := context.WithTimeout(context.Background(), sbclient.URLTestRequestTimeout)
+				err := c.URLTest(ctx, tag)
+				cancel()
+				if err != nil {
+					errMu.Lock()
+					errors[tag] = err
+					errMu.Unlock()
+				}
+			}(tag)
 		}
+		wg.Wait()
 		return testDispatchMsg{batch: batch, errors: errors, completedAt: time.Now()}
 	}
 }

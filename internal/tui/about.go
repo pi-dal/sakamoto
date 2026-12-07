@@ -6,10 +6,21 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
 )
+
+var portraitCache sync.Map
+
+type portraitCacheKey struct {
+	name      string
+	asciiArt  string
+	noColor   string
+	term      string
+	colorTerm string
+}
 
 // CC BY 2.0 portrait adaptations. Full provenance is in NOTICE.md and
 // docs/portrait-license.md; no photo or network fetch is needed at runtime.
@@ -41,6 +52,22 @@ func portraitRows(size portraitSize) []string {
 	if size.name == "" {
 		return nil
 	}
+	key := portraitCacheKey{
+		name:      size.name,
+		asciiArt:  os.Getenv("SAKAMOTO_ASCII_ART"),
+		noColor:   os.Getenv("NO_COLOR"),
+		term:      os.Getenv("TERM"),
+		colorTerm: os.Getenv("COLORTERM"),
+	}
+	if cached, ok := portraitCache.Load(key); ok {
+		return cached.([]string)
+	}
+	rows := computePortraitRows(size)
+	portraitCache.Store(key, rows)
+	return rows
+}
+
+func computePortraitRows(size portraitSize) []string {
 	profile := strings.ToLower(os.Getenv("COLORTERM"))
 	term := strings.ToLower(os.Getenv("TERM"))
 	if os.Getenv("SAKAMOTO_ASCII_ART") == "1" || os.Getenv("NO_COLOR") != "" || term == "dumb" {

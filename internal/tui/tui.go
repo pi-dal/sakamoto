@@ -50,6 +50,10 @@ type statusMsg *daemon.Status
 type connsMsg *daemon.ConnectionEvents
 type logMsg *daemon.Log
 type connectedMsg struct{ client *sbclient.Client }
+type connectedModeMsg struct {
+	client *sbclient.Client
+	mode   string
+}
 type modeMsg string
 type errMsg error
 type tickMsg struct{}

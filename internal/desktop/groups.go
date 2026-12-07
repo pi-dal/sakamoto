@@ -2,8 +2,10 @@ package desktop
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -38,14 +40,11 @@ func (c *Controller) AutomaticGroups() (AutomaticGroups, error) {
 		return AutomaticGroups{}, err
 	}
 	runtimePath := filepath.Join(filepath.Dir(c.path), "config.json")
-	runtimeRevision, err := sourceRevision(runtimePath)
-	if err != nil {
-		return AutomaticGroups{}, err
-	}
 	raw, err := os.ReadFile(runtimePath)
 	if err != nil && !os.IsNotExist(err) {
 		return AutomaticGroups{}, err
 	}
+	runtimeRevision := fmt.Sprintf("%x", sha256.Sum256(raw))
 	result := AutomaticGroups{Revision: revision, RuntimeRevision: runtimeRevision, Generated: err == nil}
 	var root struct {
 		Outbounds []map[string]any `json:"outbounds"`

@@ -30,8 +30,18 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.onNetwork(v)
 	case connectedMsg:
 		m.conn = v.client
-		if ms, err := m.conn.ClashModeStatus(context.Background()); err == nil {
-			m.mode = ms.CurrentMode
+		c := v.client
+		return m, func() tea.Msg {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			if ms, err := c.ClashModeStatus(ctx); err == nil {
+				return connectedModeMsg{client: c, mode: ms.CurrentMode}
+			}
+			return nil
+		}
+	case connectedModeMsg:
+		if v.client == m.conn {
+			m.mode = v.mode
 		}
 	case modeMsg:
 		m.mode = string(v)
@@ -149,8 +159,13 @@ func (m *model) onConnections(ev *daemon.ConnectionEvents) {
 		m.conns = map[string]*daemon.Connection{}
 	}
 	for _, e := range ev.Events {
-		if e.Type == daemon.ConnectionEventType_CONNECTION_EVENT_CLOSED {
+		if e.Type == daemon.ConnectionEventType_CONNECTION_EVENT_CLOSED || e.ClosedAt > 0 || (e.Connection != nil && e.Connection.ClosedAt > 0) {
 			delete(m.conns, e.Id)
+		} else if e.Type == daemon.ConnectionEventType_CONNECTION_EVENT_UPDATE {
+			if existing, ok := m.conns[e.Id]; ok {
+				existing.UplinkTotal += e.UplinkDelta
+				existing.DownlinkTotal += e.DownlinkDelta
+			}
 		} else if e.Connection != nil {
 			m.conns[e.Id] = e.Connection
 		}
@@ -164,7 +179,10 @@ func (m *model) onLogs(l *daemon.Log) {
 		m.logs = append(m.logs, x.Message)
 	}
 	if len(m.logs) > 100 {
-		m.logs = m.logs[len(m.logs)-100:]
+		excess := len(m.logs) - 100
+		copy(m.logs, m.logs[excess:])
+		clear(m.logs[100:])
+		m.logs = m.logs[:100]
 	}
 }
 func (m *model) onImport(v importMsg) {

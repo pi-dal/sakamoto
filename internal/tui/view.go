@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/charmbracelet/lipgloss"
@@ -397,19 +398,24 @@ func (m *model) renderHome(b *strings.Builder, startY int) {
 		m.scroll = m.cursor
 	}
 	m.scroll = max(0, min(m.scroll, len(m.rows)-1))
-	// Leave one row between groups and include it in scrolling math.
-	lineCount := func(from, to int) int {
-		n := 0
-		for i := from; i <= to && i < len(m.rows); i++ {
-			if i > from && m.rows[i].item == nil {
-				n++
+	// Leave one row between groups and include it in scrolling math (O(N) backward scan).
+	if m.cursor >= 0 && m.cursor < len(m.rows) {
+		used := 1 // cursor row itself
+		minScroll := m.cursor
+		for i := m.cursor - 1; i >= m.scroll; i-- {
+			step := 1
+			if m.rows[i+1].item == nil {
+				step++ // blank separator line before group header
 			}
-			n++
+			if used+step > available {
+				break
+			}
+			used += step
+			minScroll = i
 		}
-		return n
-	}
-	for m.scroll < m.cursor && lineCount(m.scroll, m.cursor) > available {
-		m.scroll++
+		if minScroll > m.scroll {
+			m.scroll = minScroll
+		}
 	}
 	y := startY
 	for i := m.scroll; i < len(m.rows) && y < startY+available; i++ {
@@ -494,20 +500,10 @@ func (m *model) renderNodeDetail(b *strings.Builder, startY int) {
 	}
 	fmt.Fprintf(b, " Last test   %s\n", lastTest)
 	// Show the server address only; never display UUIDs or passwords.
-	data, _ := os.ReadFile(filepath.Join(filepath.Dir(m.cfgPath), "config.json"))
-	var cfg struct {
-		Outbounds []struct {
-			Tag, Server string
-			ServerPort  int `json:"server_port"`
-		} `json:"outbounds"`
-	}
 	server := "—"
-	if json.Unmarshal(data, &cfg) == nil {
-		for _, o := range cfg.Outbounds {
-			if o.Tag == name && o.Server != "" {
-				server = fmt.Sprintf("%s:%d", o.Server, o.ServerPort)
-				break
-			}
+	if parsed, ok := cachedRuntimeConfig(filepath.Join(filepath.Dir(m.cfgPath), "config.json")); ok {
+		if addr, found := parsed.serverByTag[name]; found {
+			server = addr
 		}
 	}
 	fmt.Fprintf(b, " Server      %s\n", server)
@@ -520,21 +516,101 @@ var configSections = []string{"General", "Routing", "Proxy groups", "Nodes & sou
 
 const policySection = 6
 
-func (m *model) sectionDetails(i int) []string {
-	data, _ := os.ReadFile(filepath.Join(filepath.Dir(m.cfgPath), "config.json"))
-	var c struct {
-		Route struct {
-			Final   string `json:"final"`
-			RuleSet []struct {
-				Tag string `json:"tag"`
-			} `json:"rule_set"`
-		} `json:"route"`
-		DNS struct {
-			Servers []struct{ Tag, Type, Server string } `json:"servers"`
-		} `json:"dns"`
-		Outbounds []struct{ Tag, Type string } `json:"outbounds"`
+type cachedRuntime struct {
+	Route struct {
+		Final   string `json:"final"`
+		RuleSet []struct {
+			Tag string `json:"tag"`
+		} `json:"rule_set"`
+	} `json:"route"`
+	DNS struct {
+		Servers []struct{ Tag, Type, Server string } `json:"servers"`
+	} `json:"dns"`
+	Outbounds []struct {
+		Tag, Type, Server string
+		ServerPort        int `json:"server_port"`
+	} `json:"outbounds"`
+	serverByTag map[string]string
+}
+
+var (
+	tuiCacheMu       sync.Mutex
+	tuiRuntimePath   string
+	tuiRuntimeMod    time.Time
+	tuiRuntimeSize   int64
+	tuiRuntimeParsed cachedRuntime
+	tuiRuntimeValid  bool
+	tuiNodesPath     string
+	tuiNodesMod      time.Time
+	tuiNodesSize     int64
+	tuiNodesParsed   []gen.NodeEntry
+	tuiNodesValid    bool
+)
+
+func cachedRuntimeConfig(path string) (cachedRuntime, bool) {
+	st, err := os.Stat(path)
+	if err != nil {
+		return cachedRuntime{}, false
 	}
-	_ = json.Unmarshal(data, &c)
+	tuiCacheMu.Lock()
+	if tuiRuntimeValid && tuiRuntimePath == path && tuiRuntimeMod.Equal(st.ModTime()) && tuiRuntimeSize == st.Size() {
+		res := tuiRuntimeParsed
+		tuiCacheMu.Unlock()
+		return res, true
+	}
+	tuiCacheMu.Unlock()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return cachedRuntime{}, false
+	}
+	var parsed cachedRuntime
+	if json.Unmarshal(data, &parsed) != nil {
+		return cachedRuntime{}, false
+	}
+	parsed.serverByTag = make(map[string]string, len(parsed.Outbounds))
+	for _, o := range parsed.Outbounds {
+		if o.Server != "" {
+			parsed.serverByTag[o.Tag] = fmt.Sprintf("%s:%d", o.Server, o.ServerPort)
+		}
+	}
+	tuiCacheMu.Lock()
+	tuiRuntimePath = path
+	tuiRuntimeMod = st.ModTime()
+	tuiRuntimeSize = st.Size()
+	tuiRuntimeParsed = parsed
+	tuiRuntimeValid = true
+	tuiCacheMu.Unlock()
+	return parsed, true
+}
+
+func cachedReadNodes(path string) ([]gen.NodeEntry, error) {
+	st, err := os.Stat(path)
+	if err != nil {
+		return gen.ReadNodes(path)
+	}
+	tuiCacheMu.Lock()
+	if tuiNodesValid && tuiNodesPath == path && tuiNodesMod.Equal(st.ModTime()) && tuiNodesSize == st.Size() {
+		res := tuiNodesParsed
+		tuiCacheMu.Unlock()
+		return res, nil
+	}
+	tuiCacheMu.Unlock()
+	entries, err := gen.ReadNodes(path)
+	if err != nil {
+		return nil, err
+	}
+	tuiCacheMu.Lock()
+	tuiNodesPath = path
+	tuiNodesMod = st.ModTime()
+	tuiNodesSize = st.Size()
+	tuiNodesParsed = entries
+	tuiNodesValid = true
+	tuiCacheMu.Unlock()
+	return entries, nil
+}
+
+func (m *model) sectionDetails(i int) []string {
+	c, _ := cachedRuntimeConfig(filepath.Join(filepath.Dir(m.cfgPath), "config.json"))
 	switch i {
 	case 0:
 		var result []string
@@ -784,10 +860,43 @@ func (m *model) renderPolicy(b *strings.Builder, startY int) {
 	}
 }
 
+var (
+	tuiPolicyPath    string
+	tuiPolicyMod     time.Time
+	tuiPolicySize    int64
+	tuiPolicySummary []string
+	tuiPolicyValid   bool
+	tuiStaleConfPath string
+	tuiStaleChecked  time.Time
+	tuiStaleResult   string
+)
+
 func importedPolicySummary(confPath string) []string {
 	if u, err := url.Parse(confPath); err == nil && (u.Scheme == "http" || u.Scheme == "https") {
 		confPath = filepath.Join(filepath.Dir(confPath), "imports", "macOS.conf")
 	}
+	if st, err := os.Stat(confPath); err == nil {
+		tuiCacheMu.Lock()
+		if tuiPolicyValid && tuiPolicyPath == confPath && tuiPolicyMod.Equal(st.ModTime()) && tuiPolicySize == st.Size() {
+			res := tuiPolicySummary
+			tuiCacheMu.Unlock()
+			return res
+		}
+		tuiCacheMu.Unlock()
+		res := computeImportedPolicySummary(confPath)
+		tuiCacheMu.Lock()
+		tuiPolicyPath = confPath
+		tuiPolicyMod = st.ModTime()
+		tuiPolicySize = st.Size()
+		tuiPolicySummary = res
+		tuiPolicyValid = true
+		tuiCacheMu.Unlock()
+		return res
+	}
+	return computeImportedPolicySummary(confPath)
+}
+
+func computeImportedPolicySummary(confPath string) []string {
 	seen := map[string]bool{}
 	counts := map[string]int{"proxy": 0, "direct": 0, "reject": 0}
 	files := 0
@@ -892,7 +1001,7 @@ func (m *model) renderSources(b *strings.Builder, startY int) {
 		}
 	}
 	w.line(" Manual nodes  ·  ↑↓ select  ·  Enter edit")
-	entries, err := gen.ReadNodes(m.cfg.NodesFile)
+	entries, err := cachedReadNodes(m.cfg.NodesFile)
 	if err != nil {
 		w.line("   Read failed: " + err.Error())
 		return
@@ -923,8 +1032,16 @@ func redactURL(s string) string {
 	return "(local source)"
 }
 func staleShadowrocketSource(confPath string) string {
+	tuiCacheMu.Lock()
+	if tuiStaleConfPath == confPath && time.Since(tuiStaleChecked) < 5*time.Second {
+		res := tuiStaleResult
+		tuiCacheMu.Unlock()
+		return res
+	}
+	tuiCacheMu.Unlock()
 	home, _ := os.UserHomeDir()
 	group := filepath.Join(home, "Library", "Group Containers", "group.com.liguangming.Shadowrocket")
+	res := ""
 	for _, pair := range [][2]string{
 		{confPath, filepath.Join(group, "macOS.db.rule")},
 		{filepath.Join(filepath.Dir(confPath), "sr_top500_banlist_ad_5_25.conf"), filepath.Join(group, "sr_top500_banlist_ad_5_25.db.rule")},
@@ -932,10 +1049,16 @@ func staleShadowrocketSource(confPath string) string {
 		src, err1 := os.Stat(pair[0])
 		active, err2 := os.Stat(pair[1])
 		if err1 == nil && err2 == nil && active.ModTime().After(src.ModTime().Add(time.Minute)) {
-			return "Shadowrocket rules changed; export macOS.conf and its included ad rules again"
+			res = "Shadowrocket rules changed; export macOS.conf and its included ad rules again"
+			break
 		}
 	}
-	return ""
+	tuiCacheMu.Lock()
+	tuiStaleConfPath = confPath
+	tuiStaleChecked = time.Now()
+	tuiStaleResult = res
+	tuiCacheMu.Unlock()
+	return res
 }
 
 func (m *model) renderData(b *strings.Builder, startY int) {

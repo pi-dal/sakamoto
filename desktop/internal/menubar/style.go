@@ -18,21 +18,26 @@ const (
 // Steps 1–2: backgrounds; 3–5: control states; 6: separators; 7–8: control
 // borders; 9–10: solid accent; 11–12: text. See DESIGN.md and desktop/LICENSE.radix.
 // Dark primary hover uses light Indigo 10 to keep white 13px text above 4.5:1.
-func radixTheme(dark bool) *ui.Theme {
-	if dark {
-		return &ui.Theme{
-			Dark: true, Background: ui.Hex("#111113"), Surface: ui.Hex("#212225"), SurfaceHover: ui.Hex("#272a2d"), SurfacePressed: ui.Hex("#2e3135"), Border: ui.Hex("#363a3f"),
-			Text: ui.Hex("#edeef0"), TextMuted: ui.Hex("#b0b4ba"), Accent: ui.Hex("#3e63dd"), AccentHover: ui.Hex("#3358d4"), AccentPressed: ui.Hex("#3358d4"), AccentText: ui.Hex("#ffffff"),
-			Danger: ui.Hex("#ff9592"), Warning: ui.Hex("#ffca16"), Success: ui.Hex("#3dd68c"), Selection: ui.Hex("#253974"), Focus: ui.Hex("#3e63dd"),
-			Inverse: ui.Hex("#edeef0"), InverseText: ui.Hex("#111113"), Scrollbar: ui.Hex("#696e77"), ScrollbarWidth: 6, Radius: radius, Spacing: 4, FontSize: fontBody,
-		}
+var (
+	radixDarkTheme = &ui.Theme{
+		Dark: true, Background: ui.Hex("#111113"), Surface: ui.Hex("#212225"), SurfaceHover: ui.Hex("#272a2d"), SurfacePressed: ui.Hex("#2e3135"), Border: ui.Hex("#363a3f"),
+		Text: ui.Hex("#edeef0"), TextMuted: ui.Hex("#b0b4ba"), Accent: ui.Hex("#3e63dd"), AccentHover: ui.Hex("#3358d4"), AccentPressed: ui.Hex("#3358d4"), AccentText: ui.Hex("#ffffff"),
+		Danger: ui.Hex("#ff9592"), Warning: ui.Hex("#ffca16"), Success: ui.Hex("#3dd68c"), Selection: ui.Hex("#253974"), Focus: ui.Hex("#3e63dd"),
+		Inverse: ui.Hex("#edeef0"), InverseText: ui.Hex("#111113"), Scrollbar: ui.Hex("#696e77"), ScrollbarWidth: 6, Radius: radius, Spacing: 4, FontSize: fontBody,
 	}
-	return &ui.Theme{
+	radixLightTheme = &ui.Theme{
 		Background: ui.Hex("#fcfcfd"), Surface: ui.Hex("#f0f0f3"), SurfaceHover: ui.Hex("#e8e8ec"), SurfacePressed: ui.Hex("#e0e1e6"), Border: ui.Hex("#d9d9e0"),
 		Text: ui.Hex("#1c2024"), TextMuted: ui.Hex("#60646c"), Accent: ui.Hex("#3e63dd"), AccentHover: ui.Hex("#3358d4"), AccentPressed: ui.Hex("#3358d4"), AccentText: ui.Hex("#ffffff"),
 		Danger: ui.Hex("#ce2c31"), Warning: ui.Hex("#ab6400"), Success: ui.Hex("#218358"), Selection: ui.Hex("#d2deff"), Focus: ui.Hex("#3e63dd"),
 		Inverse: ui.Hex("#1c2024"), InverseText: ui.Hex("#fcfcfd"), Scrollbar: ui.Hex("#8b8d98"), ScrollbarWidth: 6, Radius: radius, Spacing: 4, FontSize: fontBody,
 	}
+)
+
+func radixTheme(dark bool) *ui.Theme {
+	if dark {
+		return radixDarkTheme
+	}
+	return radixLightTheme
 }
 
 func controlBorder(c *ui.Context, hover bool) ui.Color {

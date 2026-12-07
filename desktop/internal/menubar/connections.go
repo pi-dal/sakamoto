@@ -10,6 +10,9 @@ import (
 )
 
 func (p *Panel) setConnections(visible bool) {
+	if p.connections == visible && p.connectionQuery == "" && p.connectionFilter == "" {
+		return
+	}
 	p.connections = visible
 	p.backend.SetConnectionsVisible(visible)
 	p.connectionQuery = ""
@@ -31,10 +34,19 @@ func (p *Panel) connectionsView(c *ui.Context) {
 	ui.Column(c).Grow(1).MinHeight(0).Gap(8).Children(func() {
 		panelSearchLabel(c.Key("connection-search"), &p.connectionQuery, "Search connections")
 		query := strings.ToLower(strings.TrimSpace(p.connectionQuery))
-		items := make([]desktop.Connection, 0, len(s.Connections))
-		for _, v := range s.Connections {
-			if query == "" || strings.Contains(strings.ToLower(strings.Join([]string{v.Target, v.Destination, v.Process, v.Outbound, v.Network}, "\n")), query) {
-				items = append(items, v)
+		var items []desktop.Connection
+		if query == "" {
+			items = s.Connections
+		} else {
+			items = make([]desktop.Connection, 0, len(s.Connections))
+			for _, v := range s.Connections {
+				if strings.Contains(strings.ToLower(v.Target), query) ||
+					strings.Contains(strings.ToLower(v.Destination), query) ||
+					strings.Contains(strings.ToLower(v.Process), query) ||
+					strings.Contains(strings.ToLower(v.Outbound), query) ||
+					strings.Contains(strings.ToLower(v.Network), query) {
+					items = append(items, v)
+				}
 			}
 		}
 		if s.ConnectionsState == desktop.ConnectionsLive {

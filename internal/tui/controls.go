@@ -19,13 +19,23 @@ type contentWriter struct {
 	m                    *model
 	b                    *strings.Builder
 	startY, initialLines int
+	scanned, lines       int
 }
 
 func newContentWriter(m *model, b *strings.Builder, startY int) *contentWriter {
-	return &contentWriter{m: m, b: b, startY: startY, initialLines: strings.Count(b.String(), "\n")}
+	s := b.String()
+	initial := strings.Count(s, "\n")
+	return &contentWriter{m: m, b: b, startY: startY, initialLines: initial, scanned: len(s), lines: initial}
 }
-func (w *contentWriter) y() int           { return w.startY + strings.Count(w.b.String(), "\n") - w.initialLines }
-func (w *contentWriter) line(text string) { w.b.WriteString(text + "\n") }
+func (w *contentWriter) y() int {
+	s := w.b.String()
+	if len(s) > w.scanned {
+		w.lines += strings.Count(s[w.scanned:], "\n")
+		w.scanned = len(s)
+	}
+	return w.startY + w.lines - w.initialLines
+}
+func (w *contentWriter) line(text string) { w.b.WriteString(text); w.b.WriteByte('\n') }
 func (w *contentWriter) hovered(x, width, y int) bool {
 	return w.m.hoverY == y && w.m.hoverX >= x+2 && w.m.hoverX < x+2+width
 }

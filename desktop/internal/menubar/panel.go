@@ -492,11 +492,17 @@ func (p *Panel) nodes(c *ui.Context) {
 				break
 			}
 		}
-		items := []*daemon.GroupItem{}
+		var items []*daemon.GroupItem
 		if group != nil {
-			for _, item := range group.Items {
-				if strings.Contains(strings.ToLower(item.Tag), strings.ToLower(p.query)) {
-					items = append(items, item)
+			query := strings.ToLower(p.query)
+			if query == "" {
+				items = group.Items
+			} else {
+				items = make([]*daemon.GroupItem, 0, len(group.Items))
+				for _, item := range group.Items {
+					if strings.Contains(strings.ToLower(item.Tag), query) {
+						items = append(items, item)
+					}
 				}
 			}
 		}

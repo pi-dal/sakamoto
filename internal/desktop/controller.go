@@ -15,7 +15,6 @@ import (
 	"github.com/pi-dal/sakamoto/internal/core"
 	"github.com/pi-dal/sakamoto/internal/sbclient"
 	"github.com/sagernet/sing-box/daemon"
-	"google.golang.org/protobuf/proto"
 )
 
 // Options bounds observation and allows isolated end-to-end service fixtures.
@@ -101,10 +100,7 @@ func (c *Controller) Snapshot() Snapshot {
 	}
 	s.Connections = append([]Connection(nil), s.Connections...)
 	s.Modes = append([]string(nil), s.Modes...)
-	s.Groups = make([]*daemon.Group, len(c.state.Groups))
-	for i, g := range c.state.Groups {
-		s.Groups[i] = proto.Clone(g).(*daemon.Group)
-	}
+	s.Groups = append([]*daemon.Group(nil), c.state.Groups...)
 	s.Tests = make(map[string]core.NodeStatus, len(c.state.Tests))
 	for tag, state := range c.state.Tests {
 		s.Tests[tag] = state
@@ -271,6 +267,17 @@ func (c *Controller) refresh(ctx context.Context) (*config.Config, string) {
 	if c.opts.ExternalCore {
 		return c.refreshExternal(ctx, cfg, ready, raw)
 	}
+	var (
+		conflict bool
+		wg       sync.WaitGroup
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		checkCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		conflict = c.opts.ConflictCheck(checkCtx)
+	}()
 	reply, err := runtimeStatus(ctx, c.path)
 	service := core.ServiceUnavailable
 	dns, pid := "", ""
@@ -292,15 +299,14 @@ func (c *Controller) refresh(ctx context.Context) (*config.Config, string) {
 		}
 	}
 	if ctx.Err() != nil {
+		wg.Wait()
 		return cfg, ""
 	}
-	checkCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	conflict := c.opts.ConflictCheck(checkCtx)
-	cancel()
 	known, supported, fallback := false, false, false
 	if !c.opts.ExternalCore && service != core.ServiceUnavailable {
 		known, supported, fallback = runtimeRecoveryStatus(ctx, c.path)
 	}
+	wg.Wait()
 	c.update(func(s *Snapshot) {
 		if !c.visible || ctx.Err() != nil {
 			return
