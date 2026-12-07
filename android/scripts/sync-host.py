@@ -101,7 +101,9 @@ for name, data in files.items():
         raise RuntimeError('Device source differs from host; reconcile before replacing snapshot')
 # Compile the bytes used in the package before handing anything to a device.
 with tempfile.TemporaryDirectory(prefix='sakamoto-export-') as tmp:
-    work = Path(tmp)
+    # Canonicalize before writing: the generator embeds these paths in
+    # sidecars and the rule sandbox below compares resolved paths.
+    work = Path(tmp).resolve()
     for name, data in files.items():
         target = work / name
         target.parent.mkdir(parents=True, exist_ok=True)
