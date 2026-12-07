@@ -1,3 +1,15 @@
+# Desktop 0.2.33
+
+This is a performance release. The shared desktop client and TUI use fewer
+background cycles and less memory churn:
+
+- Menu bar and TUI screens no longer perform per-frame disk reads; configuration, node and portrait data is cached by file identity with explicit invalidation.
+- Quadratic rendering and scanning loops are single-pass, and connection lists use shallow copies of immutable data.
+- The core skips conflict polling while sing-box is stopped, caches watcher/proxy configuration, and parallelizes subscription, GeoIP and Tailscale generation work.
+- URL testing runs off the selection event loop with deduplicated tags and bounded concurrency.
+
+Behavior, recovery policy and configuration formats are unchanged.
+
 # Desktop 0.2.29
 
 On macOS, **Settings** in the menu bar panel opens a separate window. You can also press **Command–comma** while the panel has focus or choose **Settings** from the tray context menu.
