@@ -212,6 +212,9 @@ class SakamotoVpnService : VpnService(), PlatformInterface {
 
     override fun useProcFS(): Boolean = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q
 
+    private val uidPackageCache = android.util.LruCache<Int, Pair<Long, List<String>>>(128)
+    private val uidPackageCacheTtlMs = 60_000L
+
     override fun findConnectionOwner(
         ipProtocol: Int,
         sourceAddress: String,
@@ -230,11 +233,19 @@ class SakamotoVpnService : VpnService(), PlatformInterface {
             InetSocketAddress(destinationAddress, destinationPort),
         )
         if (uid == Process.INVALID_UID) error("android: connection owner not found")
-        val packages = packageManager.getPackagesForUid(uid)
+        val now = android.os.SystemClock.elapsedRealtime()
+        val cached = uidPackageCache.get(uid)
+        val packages = if (cached != null && now - cached.first < uidPackageCacheTtlMs) {
+            cached.second
+        } else {
+            (packageManager.getPackagesForUid(uid)?.toList() ?: emptyList()).also {
+                if (it.isNotEmpty()) uidPackageCache.put(uid, now to it)
+            }
+        }
         val owner = ConnectionOwner()
         owner.userId = uid
-        owner.userName = packages?.firstOrNull() ?: ""
-        owner.setAndroidPackageNames(StringListIterator(packages?.toList() ?: emptyList()))
+        owner.userName = packages.firstOrNull() ?: ""
+        owner.setAndroidPackageNames(StringListIterator(packages))
         return owner
     }
 

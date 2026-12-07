@@ -75,7 +75,9 @@ class VpnStatusFragment : androidx.fragment.app.Fragment() {
         super.onViewCreated(view, state)
         viewLifecycleOwner.lifecycleScope.launch {
             viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
-                while (isActive) { update?.invoke(); delay(1000) }
+                launch { VpnDiagnostics.observe(requireContext()).collect { update?.invoke() } }
+                launch { MobilecoreRuntime.state.collect { update?.invoke() } }
+                launch { com.pidal.sakamoto.command.CommandClientRuntime.channelConnected.collect { update?.invoke() } }
             }
         }
     }

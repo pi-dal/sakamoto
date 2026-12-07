@@ -171,8 +171,22 @@ class ProfilesFragment : androidx.fragment.app.Fragment() {
                 // Only rows crossing a wall-clock freshness boundary are rebound.
                 launch {
                     while (true) {
-                        kotlinx.coroutines.delay(5000)
-                        renderList()
+                        val nowSec = System.currentTimeMillis() / 1000
+                        val nextExpirySec = if (live) {
+                            groups.asSequence()
+                                .flatMap { it.items.asSequence() }
+                                .map { it.testedAt }
+                                .filter { it > 0 && it + 121 > nowSec }
+                                .minOrNull()
+                                ?.plus(121)
+                        } else null
+                        if (nextExpirySec != null) {
+                            val waitMs = ((nextExpirySec - nowSec) * 1000L).coerceIn(1000L, 60_000L)
+                            kotlinx.coroutines.delay(waitMs)
+                            renderList()
+                        } else {
+                            kotlinx.coroutines.delay(15_000L)
+                        }
                     }
                 }
             }
@@ -434,31 +448,34 @@ class ProfilesFragment : androidx.fragment.app.Fragment() {
         }
         fun dp(value: Int) = (value * context.resources.displayMetrics.density).toInt()
 
+        private val primaryColor = context.getColor(R.color.primary)
+        private val onSurfaceColor = context.getColor(R.color.on_surface)
+        private val onSurfaceVariantColor = context.getColor(R.color.on_surface_variant)
+        private val primaryTint = android.content.res.ColorStateList.valueOf(primaryColor)
+        private val variantTint = android.content.res.ColorStateList.valueOf(onSurfaceVariantColor)
+        private val errorColor = MaterialColors.getColor(this, com.google.android.material.R.attr.colorError)
+
         fun bind(row: NodeRow) {
             this.row = row
             name.text = row.tag
-            name.setTextColor(context.getColor(if (row.selected) R.color.primary else R.color.on_surface))
+            name.setTextColor(if (row.selected) primaryColor else onSurfaceColor)
             detail.text = when {
                 row.isGroup && row.members > 0 -> context.getString(R.string.ux_profiles_group_detail, row.members)
                 row.isGroup -> context.getString(R.string.ux_profiles_group_detail_unlabeled)
                 else -> row.type
             }
-            status.setImageResource(if (row.selected) R.drawable.ic_selected else R.drawable.ux_profiles_radio_off)
-            status.imageTintList = android.content.res.ColorStateList.valueOf(context.getColor(
-                if (row.selected) R.color.primary else R.color.on_surface_variant
-            ))
             if (row.isGroup) {
                 // Groups navigate: a routing glyph, never a selection radio.
                 status.setImageResource(R.drawable.ic_route)
-                status.imageTintList = android.content.res.ColorStateList.valueOf(context.getColor(R.color.on_surface_variant))
+                status.imageTintList = variantTint
                 status.visibility = View.VISIBLE
             } else if (row.selected) {
                 status.setImageResource(R.drawable.ic_selected)
-                status.imageTintList = android.content.res.ColorStateList.valueOf(context.getColor(R.color.primary))
+                status.imageTintList = primaryTint
                 status.visibility = View.VISIBLE
             } else if (row.selectable) {
                 status.setImageResource(R.drawable.ux_profiles_radio_off)
-                status.imageTintList = android.content.res.ColorStateList.valueOf(context.getColor(R.color.on_surface_variant))
+                status.imageTintList = variantTint
                 status.visibility = View.VISIBLE
             } else {
                 // Automatic groups: no ring on unselected rows — honest nonselectable affordance.
@@ -471,12 +488,11 @@ class ProfilesFragment : androidx.fragment.app.Fragment() {
                 delay.visibility = View.GONE
                 latencyWord = detail.text
             } else {
-                val errorColor = MaterialColors.getColor(this, com.google.android.material.R.attr.colorError)
                 when {
                     row.testedAt > 0 && row.delay > 0 -> {
                         delay.text = context.getString(R.string.widget_latency_value, row.delay) +
                             if (stale) "\n" + context.getString(R.string.ux_profiles_stale_label) else ""
-                        delay.setTextColor(context.getColor(if (stale) R.color.on_surface_variant else R.color.primary))
+                        delay.setTextColor(if (stale) onSurfaceVariantColor else primaryColor)
                     }
                     row.testedAt > 0 -> {
                         delay.text = context.getString(R.string.widget_latency_failed) +

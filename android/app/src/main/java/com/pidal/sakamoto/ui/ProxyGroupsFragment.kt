@@ -145,7 +145,8 @@ class ProxyGroupEditorFragment : androidx.fragment.app.Fragment(), UnsavedConfig
         }
         available?.let { group ->
             group.removeAllViews()
-            val matches = candidates.filter { it.first !in edit.members && (query.isEmpty() || it.first.contains(query, true)) }
+            val memberSet = edit.members.toHashSet()
+            val matches = candidates.filter { it.first !in memberSet && (query.isEmpty() || it.first.contains(query, true)) }
             if (matches.isEmpty()) page.paragraph(group, getString(R.string.group_no_matches))
             for ((tag, type) in matches.take(availableLimit)) page.row(group, tag, type, R.drawable.ic_node) {
                 edit = edit.copy(members = edit.members + tag); dirty = true; renderMembers(); renderBehavior()

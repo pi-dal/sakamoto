@@ -85,22 +85,58 @@ object ConfigRepository {
 
     private fun file(context: Context): File = File(context.filesDir, FILE_NAME)
 
+    private data class CachedManifest(
+        val path: String,
+        val lastModified: Long,
+        val length: Long,
+        val receipt: String,
+        val config: StagedConfig,
+    )
+
+    @Volatile private var cachedManifest: CachedManifest? = null
+
+    private fun readCached(context: Context): CachedManifest? {
+        val f = file(context)
+        if (!f.exists()) {
+            cachedManifest = null
+            return null
+        }
+        val path = f.absolutePath
+        val mod = f.lastModified()
+        val len = f.length()
+        val existing = cachedManifest
+        if (existing != null && existing.path == path && existing.lastModified == mod && existing.length == len) {
+            return existing
+        }
+        return synchronized(this) {
+            val again = cachedManifest
+            if (again != null && again.path == path && again.lastModified == mod && again.length == len) {
+                return@synchronized again
+            }
+            val bytes = f.readBytes()
+            val receipt = java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
+                .joinToString("") { "%02x".format(it) }
+            val parsed = parseManifestBytes(bytes)
+            val entry = CachedManifest(path, f.lastModified(), f.length(), receipt, parsed)
+            cachedManifest = entry
+            entry
+        }
+    }
+
     // A compact receipt can cross activity recreation without putting the private config in a Bundle.
     fun manifestReceipt(context: Context): String {
-        val manifest = file(context)
-        if (!manifest.exists()) return "absent"
-        return java.security.MessageDigest.getInstance("SHA-256").digest(manifest.readBytes())
-            .joinToString("") { "%02x".format(it) }
+        return readCached(context)?.receipt ?: "absent"
     }
 
     @Synchronized fun loadAt(context: Context, receipt: String?): StagedConfig? =
         if (receipt != null && manifestReceipt(context) == receipt) load(context) else null
 
     fun load(context: Context): StagedConfig {
-        val f = file(context)
-        if (!f.exists()) return StagedConfig()
+        return readCached(context)?.config ?: StagedConfig()
+    }
+
+    private fun parseManifestBytes(bytes: ByteArray): StagedConfig {
         return try {
-            val bytes = f.readBytes()
             val root = JSONObject(String(bytes, Charsets.UTF_8))
             val content = root.optString("generatedContent")
             val sourceVersion = root.optInt("routeSourceVersion")
@@ -241,6 +277,7 @@ object ConfigRepository {
             beforeCommit()
             sourceReaders.forEach { it() }
             android.system.Os.rename(tmp.path, file(context).path)
+            cachedManifest = null
         } finally {
             tmp.delete()
         }
@@ -381,10 +418,11 @@ object ConfigRepository {
             next.put(generated)
         }
         val originalInfo = original?.let { io.nekohasekai.mobilecore.Mobilecore.normalizePolicyRule(it.match, it.action) }
+        val originalOutbound = originalInfo?.takeIf { it.action != "reject" }?.let { destination(it.action) }
         for (i in 0 until existing.length()) {
             val rule = existing.getJSONObject(i)
             val matchesOriginal = originalInfo != null && rule.length() == (if (originalInfo.action == "reject") 2 else 3) && rule.optJSONArray(originalInfo.kind)?.let { it.length() == 1 && it.optString(0) == originalInfo.value } == true &&
-                (if (originalInfo.action == "reject") rule.optString("action") == "reject" else rule.optString("action") == "route" && rule.optString("outbound") == destination(originalInfo.action))
+                (if (originalInfo.action == "reject") rule.optString("action") == "reject" else rule.optString("action") == "route" && rule.optString("outbound") == originalOutbound)
             if (!matchesOriginal) next.put(rule)
         }
         route.put("rules", next)

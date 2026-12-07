@@ -24,6 +24,7 @@ import com.pidal.sakamoto.runtime.TailscaleRuntime
 import com.pidal.sakamoto.runtime.TailscaleUiState
 import com.pidal.sakamoto.security.TailscaleAuthKeyStore
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.launch
 
 /** Tailscale detail page using the same grouped list grammar as Settings. */
@@ -119,9 +120,13 @@ class TailscaleFragment : androidx.fragment.app.Fragment() {
         super.onViewCreated(view, state)
         refreshAuthKeyState()
         CommandClientRuntime.start(); CommandClientRuntime.subscribeTailscaleStatus()
-        viewLifecycleOwner.lifecycleScope.launch { TailscaleRuntime.state.collect { render(it) } }
-        viewLifecycleOwner.lifecycleScope.launch { CommandClientRuntime.channelConnected.collect { if (!it) invalidateDiagnostic(); updateDiagnosticButtons() } }
-        viewLifecycleOwner.lifecycleScope.launch { MobilecoreRuntime.state.collect { if (it.serviceState != "Running") invalidateDiagnostic(); updateDiagnosticButtons() } }
+        viewLifecycleOwner.lifecycleScope.launch {
+            viewLifecycleOwner.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.RESUMED) {
+                launch { TailscaleRuntime.state.collect { render(it) } }
+                launch { CommandClientRuntime.channelConnected.collect { if (!it) invalidateDiagnostic(); updateDiagnosticButtons() } }
+                launch { MobilecoreRuntime.state.collect { if (it.serviceState != "Running") invalidateDiagnostic(); updateDiagnosticButtons() } }
+            }
+        }
     }
 
     private fun refreshAuthKeyState() {
@@ -159,6 +164,7 @@ class TailscaleFragment : androidx.fragment.app.Fragment() {
 
     override fun onDestroyView() {
         CommandClientRuntime.cancelTailscalePing()
+        CommandClientRuntime.stopTailscaleSubscription()
         diagnosticJob?.cancel()
         diagnosticGeneration += 1
         diagnosticJob = null; diagnosticTarget = null; diagnosticReport = ""

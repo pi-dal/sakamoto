@@ -4,7 +4,9 @@ import android.os.Bundle
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.snackbar.Snackbar
 import com.pidal.sakamoto.R
@@ -24,12 +26,14 @@ class ExperimentsFragment : androidx.fragment.app.Fragment() {
     override fun onViewCreated(view: View, state: Bundle?) {
         super.onViewCreated(view, state)
         viewLifecycleOwner.lifecycleScope.launch {
-            combine(ExperimentRuntime.status, ConfigRepository.changes) { status, _ -> status }.collect { status ->
-                val ctx = requireContext()
-                val profile = ConfigRepository.load(ctx)
-                if (profile != renderedProfile || ExperimentRuntime.learned(ctx, profile) != renderedDomains ||
-                    (!status.pending && ExperimentRuntime.history(ctx, profile).lastOrNull() != historySignature)) refresh()
-                statusRow?.detail(statusDetail(status.message))
+            viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                combine(ExperimentRuntime.status, ConfigRepository.changes) { status, _ -> status }.collect { status ->
+                    val ctx = requireContext()
+                    val profile = ConfigRepository.load(ctx)
+                    if (profile != renderedProfile || ExperimentRuntime.learned(ctx, profile) != renderedDomains ||
+                        (!status.pending && ExperimentRuntime.history(ctx, profile).lastOrNull() != historySignature)) refresh()
+                    statusRow?.detail(statusDetail(status.message))
+                }
             }
         }
     }

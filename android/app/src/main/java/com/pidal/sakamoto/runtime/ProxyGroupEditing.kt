@@ -108,16 +108,20 @@ object ProxyGroupEditing {
         val members = row.optJSONArray("outbounds") ?: JSONArray()
         ProxyGroupEdit(row.getString("tag"), row.getString("type"), (0 until members.length()).map { members.getString(it) }, row.optString("default"), row.optString("url", "https://www.gstatic.com/generate_204"), row.optString("interval", "3m"))
     }
+    private val intervalRegex = Regex("(?:[0-9]+(?:\\.[0-9]+)?(?:ms|s|m|h))+")
+
     fun apply(content: String, saved: ProxyGroupEdit): String {
         val edit = resolving(content, saved)
         val root = JSONObject(content)
-        val rows = rows(content).toMutableList()
+        val outboundsArray = root.optJSONArray("outbounds") ?: JSONArray()
+        val rows = MutableList(outboundsArray.length()) { outboundsArray.getJSONObject(it) }
         val endpoints = root.optJSONArray("endpoints") ?: JSONArray()
         val endpointRows = (0 until endpoints.length()).map { endpoints.getJSONObject(it) }
         val tags = (rows + endpointRows).map { it.getString("tag") }
-        require(tags.distinct().size == tags.size) { "Configuration contains duplicate names." }
+        val tagSet = tags.toHashSet()
+        require(tagSet.size == tags.size) { "Configuration contains duplicate names." }
         require(edit.tag.isNotBlank() && edit.tag.length <= 128 && !edit.tag.contains('\n') && edit.type in setOf("selector", "urltest")) { "Enter a group name and choose Manual or Automatic." }
-        require(edit.members.isNotEmpty() && edit.members.distinct().size == edit.members.size && edit.tag !in edit.members && edit.members.all { it in tags }) { "Choose at least one existing member. A group cannot contain itself or missing nodes." }
+        require(edit.members.isNotEmpty() && edit.members.toHashSet().size == edit.members.size && edit.tag !in edit.members && edit.members.all { it in tagSet }) { "Choose at least one existing member. A group cannot contain itself or missing nodes." }
         val index = rows.indexOfFirst { it.optString("tag") == edit.tag }
         require(endpointRows.none { it.optString("tag") == edit.tag } && (index < 0 || rows[index].optString("type") in setOf("selector", "urltest"))) { "That name belongs to a node. Choose another group name." }
         val group = if (index < 0) JSONObject().put("tag", edit.tag) else rows[index]
@@ -129,7 +133,7 @@ object ProxyGroupEditing {
         } else {
             val uri = runCatching { URI(edit.url) }.getOrNull()
             require(uri?.scheme in listOf("http", "https") && !uri?.host.isNullOrBlank()) { "Enter an HTTP(S) latency test URL." }
-            require(edit.interval.matches(Regex("(?:[0-9]+(?:\\.[0-9]+)?(?:ms|s|m|h))+")) && edit.interval.any { it in '1'..'9' }) { "Enter a positive test interval, such as 30s, 3m or 1h." }
+            require(edit.interval.matches(intervalRegex) && edit.interval.any { it in '1'..'9' }) { "Enter a positive test interval, such as 30s, 3m or 1h." }
             group.remove("default"); group.put("url", edit.url).put("interval", edit.interval)
         }
         if (index < 0) rows.add(group)

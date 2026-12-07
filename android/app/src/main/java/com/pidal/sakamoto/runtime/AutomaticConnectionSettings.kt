@@ -15,6 +15,9 @@ data class AutomaticConnectionSettings(
     val onlySelectedApps: Boolean = false,
 ) {
     companion object {
+        private val domainSplitRegex = Regex("[\\s,]+")
+        private val labelRegex = Regex("[a-z0-9-]+")
+
         fun load(context: Context): AutomaticConnectionSettings {
             val prefs = context.getSharedPreferences("automatic-connection", Context.MODE_PRIVATE)
             return AutomaticConnectionSettings(
@@ -26,12 +29,12 @@ data class AutomaticConnectionSettings(
             )
         }
 
-        fun normalizeDomains(input: String): List<String> = input.split(Regex("[\\s,]+")).filter { it.isNotEmpty() }.map { token ->
+        fun normalizeDomains(input: String): List<String> = input.split(domainSplitRegex).filter { it.isNotEmpty() }.map { token ->
             val url = try { URI(if (token.contains("://")) token else "https://$token") } catch (_: Exception) { throw IllegalArgumentException("Enter a domain or HTTP/HTTPS URL") }
             require(url.scheme.lowercase() in setOf("http", "https") && url.userInfo == null) { "Enter an HTTP/HTTPS URL without credentials" }
             val host = url.host?.lowercase()?.trimEnd('.') ?: throw IllegalArgumentException("Enter a valid domain")
             val ascii = IDN.toASCII(host)
-            require(ascii.length <= 253 && ascii.split('.').all { it.isNotEmpty() && it.length <= 63 && it.first() != '-' && it.last() != '-' && it.matches(Regex("[a-z0-9-]+")) }) { "Enter a valid domain" }
+            require(ascii.length <= 253 && ascii.split('.').all { it.isNotEmpty() && it.length <= 63 && it.first() != '-' && it.last() != '-' && it.matches(labelRegex) }) { "Enter a valid domain" }
             ascii
         }.distinct()
     }

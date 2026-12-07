@@ -42,7 +42,15 @@ open class VpnWidgetProvider : AppWidgetProvider() {
         }
 
         /** A value projection also permits synthetic render tests without changing VPN state. */
-        fun render(context: Context, layout: Int, minHeight: Int, model: com.pidal.sakamoto.runtime.WidgetPresentation.Model, minWidth: Int = 160): RemoteViews {
+        fun render(
+            context: Context,
+            layout: Int,
+            minHeight: Int,
+            model: com.pidal.sakamoto.runtime.WidgetPresentation.Model,
+            minWidth: Int = 160,
+            experimentMode: String? = null,
+            learnedCount: Int? = null,
+        ): RemoteViews {
             val health = model.health
             val title = context.getString(when (health) {
                 com.pidal.sakamoto.runtime.WidgetPresentation.Health.OFF -> R.string.widget_off
@@ -131,8 +139,9 @@ open class VpnWidgetProvider : AppWidgetProvider() {
                     val hasMeasurement = model.latency in setOf(com.pidal.sakamoto.runtime.WidgetPresentation.Latency.FRESH, com.pidal.sakamoto.runtime.WidgetPresentation.Latency.STALE, com.pidal.sakamoto.runtime.WidgetPresentation.Latency.FAILED)
                     val timestamp = if (hasMeasurement && model.testedAt > 0) android.text.format.DateFormat.format("HH:mm", java.util.Date(model.testedAt * 1000)).toString() else ""
                     view.setTextViewText(R.id.widget_latency_label, context.getString(if (model.latency == com.pidal.sakamoto.runtime.WidgetPresentation.Latency.STALE) R.string.widget_latency_stale else R.string.widget_latency_short_label) + if (timestamp.isNotEmpty()) " · $timestamp" else "")
-                    val experiment = com.pidal.sakamoto.runtime.ExperimentRuntime.settings(context)
-                    view.setTextViewText(R.id.widget_experiment, context.getString(R.string.widget_experiment_short, experiment.mode, com.pidal.sakamoto.runtime.ExperimentRuntime.learned(context).size))
+                    val mode = experimentMode ?: com.pidal.sakamoto.runtime.ExperimentRuntime.settings(context).mode
+                    val learned = learnedCount ?: com.pidal.sakamoto.runtime.ExperimentRuntime.learned(context).size
+                    view.setTextViewText(R.id.widget_experiment, context.getString(R.string.widget_experiment_short, mode, learned))
                     view.setOnClickPendingIntent(R.id.widget_check, if (running) SystemStatusSurface.pending(context, SystemStatusSurface.ACTION_CHECK) else openStatus)
                     view.setContentDescription(R.id.widget_check, context.getString(R.string.vpn_check_now))
                 }
@@ -141,6 +150,15 @@ open class VpnWidgetProvider : AppWidgetProvider() {
         }
 
         fun update(context: Context, manager: AppWidgetManager, ids: IntArray) {
+            if (ids.isEmpty()) return
+            val runtime = MobilecoreRuntime.state.value
+            val system = com.pidal.sakamoto.runtime.VpnDiagnostics.snapshot(context)
+            val model = com.pidal.sakamoto.runtime.WidgetPresentation.resolve(
+                runtime, system.vpn, system.physical.isNotEmpty(),
+                com.pidal.sakamoto.command.CommandClientRuntime.groups.value, System.currentTimeMillis() / 1000,
+            )
+            val experimentMode = com.pidal.sakamoto.runtime.ExperimentRuntime.settings(context).mode
+            val learnedCount = com.pidal.sakamoto.runtime.ExperimentRuntime.learned(context).size
             ids.forEach { id ->
                 val info = manager.getAppWidgetInfo(id) ?: return@forEach
                 val options = manager.getAppWidgetOptions(id)
@@ -154,14 +172,14 @@ open class VpnWidgetProvider : AppWidgetProvider() {
                 if (android.os.Build.VERSION.SDK_INT >= 31 && sizes.isNotEmpty()) {
                     val variants = sizes.distinct().take(16).associateWith { size ->
                         val layout = layoutFor(info.provider.className, size.width.toInt(), size.height.toInt(), context.resources.configuration.fontScale)
-                        views(context, layout, size.height.toInt(), size.width.toInt())
+                        render(context, layout, size.height.toInt(), model, size.width.toInt(), experimentMode, learnedCount)
                     }
                     manager.updateAppWidget(id, RemoteViews(variants))
                 } else {
                     // Legacy min/max combine different orientations; portrait
                     // is minWidth×maxHeight, not minWidth×minHeight.
-                    val portrait = views(context, layoutFor(info.provider.className, minWidth, maxHeight, context.resources.configuration.fontScale), maxHeight, minWidth)
-                    val landscape = views(context, layoutFor(info.provider.className, maxWidth, minHeight, context.resources.configuration.fontScale), minHeight, maxWidth)
+                    val portrait = render(context, layoutFor(info.provider.className, minWidth, maxHeight, context.resources.configuration.fontScale), maxHeight, model, minWidth, experimentMode, learnedCount)
+                    val landscape = render(context, layoutFor(info.provider.className, maxWidth, minHeight, context.resources.configuration.fontScale), minHeight, model, maxWidth, experimentMode, learnedCount)
                     manager.updateAppWidget(id, RemoteViews(landscape, portrait))
                 }
             }

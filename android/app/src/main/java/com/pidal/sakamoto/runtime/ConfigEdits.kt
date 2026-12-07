@@ -134,7 +134,7 @@ object ConfigEdits {
     }
 
     fun updateExit(content: String, tag: String, server: String, port: Int, detour: String, username: String, password: String): String {
-        require(server.isNotBlank() && !server.contains(Regex("\\s"))) { "Enter a server address" }
+        require(server.isNotBlank() && server.none { it.isWhitespace() }) { "Enter a server address" }
         require(port in 1..65535) { "Port must be 1–65535" }
         val root = JSONObject(content)
         val array = root.getJSONArray("outbounds")

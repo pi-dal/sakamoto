@@ -219,7 +219,7 @@ class TunnelBoxService(private val service: Service, private val platformInterfa
         java.io.File(ConfigRepository.packageDirectory(service, config.confirmedRevision), ".apply-rollback")
 
     private fun retainedProfile(journal: RecoverySession): Profile = Profile(journal.retainedConfig(), journal.retainedMetadata(), retained = true)
-    private fun startProfile(server: CommandServer, journal: RecoverySession, profile: Profile, operation: Long, initial: Boolean, beforeNative: (() -> Unit)? = null, confirmNative: (() -> Unit)? = null, rollbackOf: ConfigRepository.StagedConfig? = null, checkpoint: ((String) -> (() -> Unit))? = null) {
+    private fun startProfile(server: CommandServer, journal: RecoverySession, profile: Profile, operation: Long, initial: Boolean, beforeNative: (() -> Unit)? = null, confirmNative: (() -> Unit)? = null, rollbackOf: ConfigRepository.StagedConfig? = null, checkpoint: ((String) -> (() -> Unit))? = null, preValidated: Boolean = false) {
         current(operation)
         // The active snapshot is the rollback target of this uncommitted transaction.
         // For cold recovery or a concurrent edit, the current privacy policy must match.
@@ -227,7 +227,7 @@ class TunnelBoxService(private val service: Service, private val platformInterfa
             Mobilecore.checkRegionalDNSRecovery(currentProfile().content, profile.content)
         }
         com.pidal.sakamoto.runtime.TunnelPackage.validateRouteSource(profile.content, JSONObject(profile.metadata).optInt("routeSourceVersion"))
-        Libbox.checkConfig(profile.content)
+        if (!preValidated) Libbox.checkConfig(profile.content)
         val receipt = checkNotNull(journalTicket)
         journal.prepare(receipt, profile.content, profile.metadata, service.filesDir.absolutePath)
         val captured = journal.preparedConfig()
@@ -335,7 +335,7 @@ class TunnelBoxService(private val service: Service, private val platformInterfa
                     val entry = confirmed.prepare(captured, next.metadata, baseReceipt, service.filesDir)
                     val publish: () -> Unit = { confirmed.commit(entry) }
                     publish
-                })
+                }, preValidated = true)
                 cleanDisconnect = confirmed
             } catch (error: Exception) {
                 MobilecoreRuntime.configEvent("regenerate_failed")

@@ -119,8 +119,19 @@ object DefaultNetworkMonitor {
         }
         val name = network?.let { links[it]?.interfaceName }
         val index = name?.let { runCatching { NetworkInterface.getByName(it)?.index ?: -1 }.getOrDefault(-1) } ?: -1
-        val snapshot = Snapshot(network, network?.let { links[it]?.toString() ?: "" } ?: "",
-            network?.let { networks[it]?.toString() ?: "" } ?: "", index)
+        val linkSig = network?.let { net ->
+            links[net]?.let { lp -> "${lp.interfaceName}|${lp.linkAddresses}|${lp.dnsServers}" } ?: ""
+        } ?: ""
+        val capSig = network?.let { net ->
+            networks[net]?.let { nc ->
+                val metered = !nc.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+                val wifi = nc.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                val cell = nc.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+                val eth = nc.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+                "$metered|$wifi|$cell|$eth"
+            } ?: ""
+        } ?: ""
+        val snapshot = Snapshot(network, linkSig, capSig, index)
         val probePath = ProbePath(network, snapshot.linkSignature)
         if (probePath != lastProbePath) {
             if (lastProbePath != null) com.pidal.sakamoto.runtime.ExperimentRuntime.networkChanged()

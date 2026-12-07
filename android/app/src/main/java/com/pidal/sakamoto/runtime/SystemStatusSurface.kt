@@ -75,7 +75,7 @@ object SystemStatusSurface {
     fun start(context: Context) {
         if (job != null) return
         val app = context.applicationContext
-        job = CoroutineScope(SupervisorJob() + Dispatchers.Main).launch {
+        job = CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             val preferenceChanges = ConfigRepository.changes.map { ExperimentRuntime.preferences(app) }.distinctUntilChanged().flatMapLatest { prefs -> callbackFlow<Unit> {
                 val listener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
                     if (key == "settings" || key == "learned") trySend(Unit)
