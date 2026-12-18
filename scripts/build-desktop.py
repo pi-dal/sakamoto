@@ -20,6 +20,21 @@ def run(command, **kwargs):
     subprocess.run(command, check=True, **kwargs)
 
 
+def load_compiler_policy(path: Path) -> dict:
+    policy = json.loads(path.read_text())
+    if not isinstance(policy, dict):
+        raise ValueError("Unsupported Go compiler policy")
+    gcflags = policy.get("gcflags")
+    if policy.get("schema") != 1 or not isinstance(gcflags, list) or not all(isinstance(f, str) and "=" in f for f in gcflags):
+        raise ValueError("Unsupported Go compiler policy")
+    return policy
+
+
+def desktop_build_command(system: str, binary: Path, gcflags: list[str]) -> list[str]:
+    flags = "-s -w" + (" -H=windowsgui" if system == "windows" else "")
+    return ["go", "build", "-trimpath", f"-ldflags={flags}", *["-gcflags=" + f for f in gcflags], "-o", str(binary), "./cmd/sakamoto-menubar"]
+
+
 def main():
     host = {"Darwin": "darwin", "Windows": "windows", "Linux": "linux"}[platform.system()]
     parser = argparse.ArgumentParser(description=__doc__)
@@ -38,6 +53,11 @@ def main():
     root = Path(__file__).resolve().parents[1]
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
+    policy_path = root / "scripts/go-size-profile.json"
+    try:
+        policy = load_compiler_policy(policy_path)
+    except ValueError as exc:
+        raise SystemExit(str(exc))
     version = re.search(r'const version = "([^"]+)"', (root / "cmd/sakamoto/main.go").read_text()).group(1)
     artifacts = []
     darwin_arches = [t.split("-")[1] for t in targets if t.startswith("darwin-")]
@@ -70,8 +90,7 @@ def main():
             binary = staging / "bin" / ("sakamoto-desktop.exe" if system == "windows" else "sakamoto-desktop")
             binary.parent.mkdir(parents=True)
             env = dict(os.environ, GOOS=system, GOARCH=arch, CGO_ENABLED="0")
-            flags = "-s -w" + (" -H=windowsgui" if system == "windows" else "")
-            run(["go", "build", "-trimpath", f"-ldflags={flags}", "-o", str(binary), "./cmd/sakamoto-menubar"], cwd=root / "desktop", env=env)
+            run(desktop_build_command(system, binary, policy["gcflags"]), cwd=root / "desktop", env=env)
             resources = staging / "resources"
             resources.mkdir()
             for name in ("sakamoto.png", "sakamoto.ico"):
@@ -105,7 +124,7 @@ def main():
                     bundle.add(staging, arcname="Sakamoto")
             artifacts.append({"target": target, "file": archive.name, "bytes": archive.stat().st_size, "binaryBytes": binary.stat().st_size, "sha256": hashlib.new("sha256", archive.read_bytes()).hexdigest(), "lifecycle": "external-core", "signing": "unsigned"})
             print(f"Packaged shared desktop client: {archive}")
-    metadata = {"schema": 2, "version": version, "builderHost": host, "gitCommit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip(), "dirty": bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=root, text=True).strip()), "modules": {name: value["Version"] for name, value in modules.items()}, "nativeExecutionVerifiedByBuild": False, "artifacts": artifacts}
+    metadata = {"schema": 2, "version": version, "builderHost": host, "gitCommit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip(), "dirty": bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=root, text=True).strip()), "compilerPolicySHA256": hashlib.sha256(policy_path.read_bytes()).hexdigest(), "modules": {name: value["Version"] for name, value in modules.items()}, "nativeExecutionVerifiedByBuild": False, "artifacts": artifacts}
     (output / "release-metadata.json").write_text(json.dumps(metadata, indent=2) + "\n")
     (output / "SHA256SUMS").write_text("".join(f"{item['sha256']}  {item['file']}\n" for item in artifacts))
 

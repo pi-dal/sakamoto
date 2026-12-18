@@ -19,6 +19,25 @@ def run(command, **kwargs):
     subprocess.run(command, check=True, **kwargs)
 
 
+def load_compiler_policy(path: Path) -> dict:
+    policy = json.loads(path.read_text())
+    if not isinstance(policy, dict):
+        raise ValueError("Unsupported Go compiler policy")
+    gcflags = policy.get("gcflags")
+    if policy.get("schema") != 1 or not isinstance(gcflags, list) or not all(isinstance(f, str) and "=" in f for f in gcflags):
+        raise ValueError("Unsupported Go compiler policy")
+    return policy
+
+
+def menubar_build_commands(executable: Path, cli_binary: Path, rescue_binary: Path, version: str, gcflags: list[str]) -> tuple[list[str], list[str], list[str]]:
+    gcflag_args = ["-gcflags=" + f for f in gcflags]
+    return (
+        ["go", "build", "-trimpath", "-ldflags=-s -w", *gcflag_args, "-o", str(executable), "./cmd/sakamoto-menubar"],
+        ["go", "build", "-trimpath", "-ldflags=-s -w", *gcflag_args, "-o", str(cli_binary), "./cmd/sakamoto"],
+        ["go", "build", "-trimpath", f"-ldflags=-s -w -X main.version={version}", *gcflag_args, "-o", str(rescue_binary), "./cmd/sakamoto-rescue"],
+    )
+
+
 def notarize(app, archive, receipt, profile):
     run(["ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", str(app), str(archive)])
     if profile:
@@ -63,6 +82,11 @@ def main():
     root = Path(__file__).resolve().parents[1]
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
+    policy_path = root / "scripts/go-size-profile.json"
+    try:
+        policy = load_compiler_policy(policy_path)
+    except ValueError as exc:
+        raise SystemExit(str(exc))
     version = re.search(r'const version = "([^"]+)"', (root / "cmd/sakamoto/main.go").read_text()).group(1)
     modules = json.loads(subprocess.check_output(["go", "mod", "download", "-json", "github.com/egoist/mygo"], cwd=root / "desktop", text=True))
     onevra = json.loads(subprocess.check_output(["go", "mod", "download", "-json", "github.com/oneo-me/onevra/source"], cwd=root / "desktop", text=True))
@@ -80,15 +104,16 @@ def main():
         cli = resources / "cli"
         executable.parent.mkdir(parents=True)
         cli.mkdir(parents=True)
+        rescue = cli / "scripts/sakamoto-rescue"
+        menubar_cmd, cli_cmd, rescue_cmd = menubar_build_commands(executable, cli / "sakamoto", rescue, version, policy["gcflags"])
         env = dict(os.environ, GOOS="darwin", GOARCH=arch, CGO_ENABLED="1")
-        run(["go", "build", "-trimpath", "-ldflags=-s -w", "-o", str(executable), "./cmd/sakamoto-menubar"], cwd=root / "desktop", env=env)
-        run(["go", "build", "-trimpath", "-ldflags=-s -w", "-o", str(cli / "sakamoto"), "./cmd/sakamoto"], cwd=root, env=env)
+        run(menubar_cmd, cwd=root / "desktop", env=env)
+        run(cli_cmd, cwd=root, env=env)
         for name in ["sakamoto.example.yaml", "nodes.example.txt", "LICENSE", "NOTICE.md", "README.md", "CONTRIBUTING.md"]:
             shutil.copy2(root / name, cli / name)
         for name in ["scripts", "launchd", "docs"]:
             shutil.copytree(root / name, cli / name, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-        rescue = cli / "scripts/sakamoto-rescue"
-        run(["go", "build", "-trimpath", f"-ldflags=-s -w -X main.version={version}", "-o", str(rescue), "./cmd/sakamoto-rescue"], cwd=root, env=dict(env, CGO_ENABLED="0"))
+        run(rescue_cmd, cwd=root, env=dict(env, CGO_ENABLED="0"))
         shutil.copy2(root / "LICENSE", resources / "LICENSE")
         shutil.copy2(root / "NOTICE.md", resources / "NOTICE.md")
         licenses = resources / "licenses"
@@ -149,6 +174,7 @@ def main():
         "schema": 1, "version": version,
         "gitCommit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip(),
         "dirty": bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=root, text=True).strip()),
+        "compilerPolicySHA256": hashlib.sha256(policy_path.read_bytes()).hexdigest(),
         "mygo": modules["Version"], "onevra": onevra["Version"],
         "cgoEnabled": True, "signing": "ad-hoc" if args.sign_identity == "-" else "developer-id" if args.notarize else "identity", "notarized": args.notarize,
         "artifacts": artifacts,

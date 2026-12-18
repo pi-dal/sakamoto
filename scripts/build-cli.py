@@ -12,6 +12,24 @@ import tarfile
 import tempfile
 
 
+def load_compiler_policy(path: Path) -> dict:
+    policy = json.loads(path.read_text())
+    if not isinstance(policy, dict):
+        raise ValueError("Unsupported Go compiler policy")
+    gcflags = policy.get("gcflags")
+    if policy.get("schema") != 1 or not isinstance(gcflags, list) or not all(isinstance(f, str) and "=" in f for f in gcflags):
+        raise ValueError("Unsupported Go compiler policy")
+    return policy
+
+
+def cli_build_command(binary: Path, gcflags: list[str]) -> list[str]:
+    return ["go", "build", "-trimpath", "-ldflags=-s -w", *["-gcflags=" + f for f in gcflags], "-o", str(binary), "./cmd/sakamoto"]
+
+
+def rescue_build_command(rescue: Path, version: str, gcflags: list[str]) -> list[str]:
+    return ["go", "build", "-trimpath", f"-ldflags=-s -w -X main.version={version}", *["-gcflags=" + f for f in gcflags], "-o", str(rescue), "./cmd/sakamoto-rescue"]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--arch", action="append", choices=["arm64", "amd64"], help="Default: both supported macOS architectures")
@@ -22,9 +40,10 @@ def main():
     root = Path(__file__).resolve().parents[1]
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
-    policy = json.loads((root / "scripts/go-size-profile.json").read_text())
-    if policy.get("schema") != 1 or not all(isinstance(f, str) and "=" in f for f in policy.get("gcflags", [])):
-        raise SystemExit("Unsupported Go compiler policy")
+    try:
+        policy = load_compiler_policy(root / "scripts/go-size-profile.json")
+    except ValueError as exc:
+        raise SystemExit(str(exc))
     version = re.search(r'const version = "([^"]+)"', (root / "cmd/sakamoto/main.go").read_text()).group(1)
     artifacts = []
     for arch in dict.fromkeys(args.arch or ["arm64", "amd64"]):
@@ -35,7 +54,7 @@ def main():
             binary = package / "sakamoto"
             # Preserve upstream macOS TLS, certificate-store and native helpers.
             env = dict(os.environ, GOOS="darwin", GOARCH=arch, CGO_ENABLED="1")
-            command = ["go", "build", "-trimpath", "-ldflags=-s -w", *["-gcflags=" + f for f in policy["gcflags"]], "-o", str(binary), "./cmd/sakamoto"]
+            command = cli_build_command(binary, policy["gcflags"])
             subprocess.run(command, cwd=root, env=env, check=True)
             # Cross builds carry Go's linker signature. On macOS finalize and
             # verify an explicit ad-hoc signature for both executable slices.
@@ -48,7 +67,7 @@ def main():
                 shutil.copytree(root / directory, package / directory, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
             rescue = package / "scripts/sakamoto-rescue"
             rescue_env = dict(env, CGO_ENABLED="0")
-            subprocess.run(["go", "build", "-trimpath", f"-ldflags=-s -w -X main.version={version}", "-o", str(rescue), "./cmd/sakamoto-rescue"], cwd=root, env=rescue_env, check=True)
+            subprocess.run(rescue_build_command(rescue, version, policy["gcflags"]), cwd=root, env=rescue_env, check=True)
             subprocess.run(["codesign", "--force", "--sign", "-", str(rescue)], check=True)
             subprocess.run(["codesign", "--verify", "--strict", str(rescue)], check=True)
             target = output / (name + ".tar.gz")

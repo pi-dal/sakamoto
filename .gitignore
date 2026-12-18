@@ -22,6 +22,7 @@ __pycache__/
 /desktop/sakamoto-menubar
 /desktop/build/
 /.impeccable/
+/.pi/
 
 # OS/editor
 .DS_Store
