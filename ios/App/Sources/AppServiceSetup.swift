@@ -42,6 +42,7 @@ enum AppServiceSetup {
     /// Idempotent libbox setup for the app process. Crash-report sources are
     /// distinct per process so reports never overwrite each other.
     static func apply() throws {
+        MobilecoreConfigEditBridge.register()
         configureGeoIPCache()
         let shared = try AppPaths.sharedDirectory()
         let cache = shared.appendingPathComponent("Library/Caches", isDirectory: true)

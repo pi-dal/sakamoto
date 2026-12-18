@@ -42,6 +42,7 @@ targets:
       - path: App/Sources
       # Shared extension logic is also compiled into the app for integration
       # tests; it only starts when the PacketTunnel provider calls it.
+      - path: Extension/MobilecoreConfigEditBridge.swift
       - path: Extension/ProviderExperimentRunner.swift
       - path: Shared
       - path: App/Assets.xcassets

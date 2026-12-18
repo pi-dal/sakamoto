@@ -23,9 +23,16 @@ private struct UploadFaultFilesystem: ICloudFilesystem {
     }
 }
 
-private final class IndexFailureDefaults: UserDefaults, @unchecked Sendable {
+private final class IndexFailureDefaults: UserDefaults, ProfileIndexFlushChecking, @unchecked Sendable {
     var failNextFlush = false
     var beforeFlush: (() -> Void)?
+    func flushProfileIndex() throws {
+        beforeFlush?()
+        if failNextFlush {
+            failNextFlush = false
+            throw TunnelProfile.InvalidProfile("Could not save the configuration list. Check available storage and retry.")
+        }
+    }
     override func synchronize() -> Bool {
         beforeFlush?()
         if failNextFlush {

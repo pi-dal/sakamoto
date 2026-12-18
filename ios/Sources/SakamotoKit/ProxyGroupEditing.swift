@@ -71,6 +71,31 @@ public enum ProxyGroupEditing {
             return ProxyGroupEdit(tag: tag, type: row["type"] as? String ?? "selector", members: row["outbounds"] as? [String] ?? [], defaultMember: row["default"] as? String ?? "", url: row["url"] as? String ?? "https://www.gstatic.com/generate_204", interval: row["interval"] as? String ?? "3m", tolerance: row["tolerance"] as? Int)
         }
     }
+    /// Set a selector outbound's `"default"` member, delegating to the shared
+    /// Go bridge when registered.
+    public static func applyingSelection(_ selectedTag: String, to groupTag: String, in content: String) throws -> String {
+        if let bridge = ConfigEditBridge.current {
+            return try bridge.applyGroupSelection(content, groupTag, selectedTag)
+        }
+        guard var root = try JSONSerialization.jsonObject(with: Data(content.utf8)) as? [String: Any],
+              var rows = root["outbounds"] as? [[String: Any]] else {
+            throw TunnelProfile.InvalidProfile("Configuration outbounds must be a list of objects.")
+        }
+        guard !groupTag.isEmpty, let index = rows.firstIndex(where: { $0["tag"] as? String == groupTag }) else {
+            throw TunnelProfile.InvalidProfile("Group no longer exists.")
+        }
+        guard rows[index]["type"] as? String == "selector" else {
+            throw TunnelProfile.InvalidProfile("Automatic groups choose by latency.")
+        }
+        let members = rows[index]["outbounds"] as? [String] ?? []
+        guard !selectedTag.isEmpty, members.contains(selectedTag) else {
+            throw TunnelProfile.InvalidProfile("The default node must be a selected member.")
+        }
+        rows[index]["default"] = selectedTag
+        root["outbounds"] = rows
+        return String(decoding: try JSONSerialization.data(withJSONObject: root, options: [.sortedKeys]), as: UTF8.self)
+    }
+
     public static func applying(_ edits: [ProxyGroupEdit], to content: String) throws -> String {
         guard !edits.isEmpty else { return content }
         guard var root = try JSONSerialization.jsonObject(with: Data(content.utf8)) as? [String: Any], var rows = root["outbounds"] as? [[String: Any]] else { throw TunnelProfile.InvalidProfile("Generate or import a configuration first.") }
@@ -78,6 +103,7 @@ public enum ProxyGroupEditing {
         let tags = rows.compactMap { $0["tag"] as? String } + endpoints.compactMap { $0["tag"] as? String }
         guard Set(tags).count == tags.count, Set(edits.map(\.tag)).count == edits.count else { throw TunnelProfile.InvalidProfile("Configuration contains duplicate names.") }
         let known = Set(tags).union(edits.map(\.tag))
+        var selectorSelections: [(group: String, selected: String)] = []
         for saved in edits {
             let edit = resolving(saved, in: content, knownTags: known)
             // Keep the exclusions when the generator has no nodes for this group yet.
@@ -91,7 +117,8 @@ public enum ProxyGroupEditing {
             row["type"] = edit.type; row["outbounds"] = edit.members
             if edit.type == "selector" {
                 guard edit.defaultMember.isEmpty || edit.members.contains(edit.defaultMember) else { throw TunnelProfile.InvalidProfile("The default node must be a selected member.") }
-                if edit.defaultMember.isEmpty { row.removeValue(forKey: "default") } else { row["default"] = edit.defaultMember }
+                row.removeValue(forKey: "default")
+                if !edit.defaultMember.isEmpty { selectorSelections.append((edit.tag, edit.defaultMember)) }
                 for key in ["url", "interval", "tolerance", "idle_timeout"] { row.removeValue(forKey: key) }
             } else {
                 guard let url = URLComponents(string: edit.url), ["http", "https"].contains(url.scheme ?? ""), url.host?.isEmpty == false else { throw TunnelProfile.InvalidProfile("Enter an HTTP(S) latency test URL.") }
@@ -119,7 +146,11 @@ public enum ProxyGroupEditing {
         }
         for tag in graph.keys { try visit(tag) }
         root["outbounds"] = rows
-        return String(decoding: try JSONSerialization.data(withJSONObject: root, options: [.sortedKeys]), as: UTF8.self)
+        var updated = String(decoding: try JSONSerialization.data(withJSONObject: root, options: [.sortedKeys]), as: UTF8.self)
+        for selection in selectorSelections {
+            updated = try applyingSelection(selection.selected, to: selection.group, in: updated)
+        }
+        return updated
     }
 
     /// Rewrite outbound references, never arbitrary strings such as hosts or credentials.

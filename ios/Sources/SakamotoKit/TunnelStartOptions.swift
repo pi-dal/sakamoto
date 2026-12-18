@@ -24,14 +24,16 @@ public struct TunnelStartOptions: Codable, Equatable, Sendable {
     #endif
 
     public var routeSourceVersion: Int?
+    public var validatedConfigSHA256: String?
 
     enum CodingKeys: String, CodingKey {
         case configContent
-        case locale, profileID, experimentJSON, forceTailscaleDERP, routeSourceVersion
+        case locale, profileID, experimentJSON, forceTailscaleDERP, routeSourceVersion, validatedConfigSHA256
     }
 
-    public init(configContent: String, locale: String? = nil, profileID: String? = nil, experimentJSON: String? = nil, forceTailscaleDERP: Bool? = nil, routeSourceVersion: Int? = nil) {
+    public init(configContent: String, locale: String? = nil, profileID: String? = nil, experimentJSON: String? = nil, forceTailscaleDERP: Bool? = nil, routeSourceVersion: Int? = nil, validatedConfigSHA256: String? = nil) {
         self.routeSourceVersion = routeSourceVersion
+        self.validatedConfigSHA256 = validatedConfigSHA256
         self.configContent = configContent
         self.locale = locale
         self.profileID = profileID; self.experimentJSON = experimentJSON
@@ -141,6 +143,7 @@ public struct TunnelStartOptions: Codable, Equatable, Sendable {
         if let profileID { dict[CodingKeys.profileID.rawValue] = profileID }
         if let experimentJSON { dict[CodingKeys.experimentJSON.rawValue] = experimentJSON }
         if let forceTailscaleDERP { dict[CodingKeys.forceTailscaleDERP.rawValue] = forceTailscaleDERP }
+        if let validatedConfigSHA256 { dict[CodingKeys.validatedConfigSHA256.rawValue] = validatedConfigSHA256 }
         return dict
     }
 
@@ -162,7 +165,8 @@ public struct TunnelStartOptions: Codable, Equatable, Sendable {
             profileID: providerConfiguration[CodingKeys.profileID.rawValue] as? String,
             experimentJSON: providerConfiguration[CodingKeys.experimentJSON.rawValue] as? String,
             forceTailscaleDERP: providerConfiguration[CodingKeys.forceTailscaleDERP.rawValue] as? Bool,
-            routeSourceVersion: providerConfiguration[CodingKeys.routeSourceVersion.rawValue] as? Int
+            routeSourceVersion: providerConfiguration[CodingKeys.routeSourceVersion.rawValue] as? Int,
+            validatedConfigSHA256: providerConfiguration[CodingKeys.validatedConfigSHA256.rawValue] as? String
         )
     }
 
@@ -181,6 +185,7 @@ public struct TunnelStartOptions: Codable, Equatable, Sendable {
         if let profileID { dict[CodingKeys.profileID.rawValue] = profileID as NSString }
         if let experimentJSON { dict[CodingKeys.experimentJSON.rawValue] = experimentJSON as NSString }
         if let forceTailscaleDERP { dict[CodingKeys.forceTailscaleDERP.rawValue] = NSNumber(value: forceTailscaleDERP) }
+        if let validatedConfigSHA256 { dict[CodingKeys.validatedConfigSHA256.rawValue] = validatedConfigSHA256 as NSString }
         return dict
     }
 
@@ -195,7 +200,8 @@ public struct TunnelStartOptions: Codable, Equatable, Sendable {
             profileID: startTunnelOptions[CodingKeys.profileID.rawValue] as? String,
             experimentJSON: startTunnelOptions[CodingKeys.experimentJSON.rawValue] as? String,
             forceTailscaleDERP: (startTunnelOptions[CodingKeys.forceTailscaleDERP.rawValue] as? NSNumber)?.boolValue,
-            routeSourceVersion: (startTunnelOptions[CodingKeys.routeSourceVersion.rawValue] as? NSNumber)?.intValue
+            routeSourceVersion: (startTunnelOptions[CodingKeys.routeSourceVersion.rawValue] as? NSNumber)?.intValue,
+            validatedConfigSHA256: startTunnelOptions[CodingKeys.validatedConfigSHA256.rawValue] as? String
         )
     }
 }

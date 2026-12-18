@@ -80,6 +80,9 @@ enum ProviderProfileStore {
     static func save(_ input: TunnelStartOptions) throws -> [String: Any] {
         var options = input
         options.configContent = try TailscaleConfigInjection.withoutAuthKey(input.configContent)
+        if options.configContent != input.configContent {
+            options.validatedConfigSHA256 = nil
+        }
         guard let id = options.profileID else { throw TunnelStartOptions.ResolutionError.needsApply }
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys

@@ -2,7 +2,7 @@ import Foundation
 
 /// Edit source endpoints without exposing or rebuilding their credentials/query options.
 public enum NodeLinkEditing {
-    public struct Endpoint: Equatable {
+    public struct Endpoint: Equatable, Sendable {
         public var remark: String
         public var server: String
         public var port: Int?
@@ -26,6 +26,9 @@ public enum NodeLinkEditing {
         return url
     }
     public static func endpoint(_ raw: String) throws -> Endpoint {
+        if let bridge = ConfigEditBridge.current {
+            return try bridge.inspectNodeLink(raw)
+        }
         if let json = vmess(raw), let host = json["add"] as? String {
             let port = (json["port"] as? NSNumber)?.intValue ?? Int(json["port"] as? String ?? "") ?? 443
             return Endpoint(remark: json["ps"] as? String ?? host, server: host, port: port)
@@ -38,9 +41,12 @@ public enum NodeLinkEditing {
         return Endpoint(remark: name, server: host, port: range ? nil : url.port ?? (["socks", "socks5"].contains(url.scheme ?? "") ? 1080 : 443))
     }
     public static func updating(_ raw: String, remark: String, server: String, port: Int?) throws -> String {
+        if let port, !(1...65535).contains(port) { throw TunnelProfile.InvalidProfile("Port must be 1–65535.") }
+        if let bridge = ConfigEditBridge.current {
+            return try bridge.updateNodeLink(raw, remark, server, port)
+        }
         let name = remark.trimmingCharacters(in: .whitespacesAndNewlines), host = server.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty, !name.contains(where: { $0.isNewline || $0 == "\0" }), !host.isEmpty, !host.contains(where: { $0.isWhitespace }), !host.contains("://"), !host.contains("/") else { throw TunnelProfile.InvalidProfile("Enter a remark and an IP address or hostname.") }
-        if let port, !(1...65535).contains(port) { throw TunnelProfile.InvalidProfile("Port must be 1–65535.") }
         if var json = vmess(raw) {
             json["ps"] = name; json["add"] = host
             if let port { json["port"] = String(port) }

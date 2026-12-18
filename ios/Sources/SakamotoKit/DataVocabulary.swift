@@ -205,6 +205,80 @@ public struct ConnectionTable: Equatable, Sendable {
     }
 }
 
+/// Coalesces high-frequency connection-event batches into at most one
+/// `sortedByRecent()` snapshot per coalescing window. Incoming deltas fold into
+/// `table` immediately (`O(batch)`), while `reset`, explicit `remove`, and
+/// `reset()` publish immediately and invalidate any pending flush epoch.
+public struct ConnectionStreamCoalescer: Equatable, Sendable {
+    public enum ApplyResult: Equatable, Sendable {
+        case none
+        case coalesced
+        case scheduleFlush(epoch: UInt64)
+        case publishNow([ConnectionRecord])
+    }
+
+    public private(set) var table: ConnectionTable
+    private var epoch: UInt64 = 0
+    private var dirty = false
+    private var timerArmed = false
+
+    public init(closedCapacity: Int = 300) {
+        self.table = ConnectionTable(closedCapacity: closedCapacity)
+    }
+
+    public var count: Int { table.count }
+    public var openCount: Int { table.openCount }
+    public func record(id: String) -> ConnectionRecord? { table.record(id: id) }
+
+    public mutating func apply(_ events: [ConnectionEvent], reset: Bool) -> ApplyResult {
+        guard !events.isEmpty || reset else { return .none }
+        table.apply(events, reset: reset)
+        if reset {
+            dirty = false
+            timerArmed = false
+            epoch &+= 1
+            return .publishNow(table.sortedByRecent())
+        }
+        dirty = true
+        if !timerArmed {
+            timerArmed = true
+            epoch &+= 1
+            return .scheduleFlush(epoch: epoch)
+        }
+        return .coalesced
+    }
+
+    public mutating func flush(epoch expectedEpoch: UInt64) -> [ConnectionRecord]? {
+        guard expectedEpoch == epoch, timerArmed, dirty else { return nil }
+        dirty = false
+        timerArmed = false
+        epoch &+= 1
+        return table.sortedByRecent()
+    }
+
+    public mutating func remove(id: String) -> [ConnectionRecord] {
+        table.remove(id: id)
+        dirty = false
+        timerArmed = false
+        epoch &+= 1
+        return table.sortedByRecent()
+    }
+
+    public mutating func cancelPendingFlush() {
+        dirty = false
+        timerArmed = false
+        epoch &+= 1
+    }
+
+    public mutating func reset() -> [ConnectionRecord] {
+        table = ConnectionTable(closedCapacity: table.closedCapacity)
+        dirty = false
+        timerArmed = false
+        epoch &+= 1
+        return []
+    }
+}
+
 /// Capped log tail for the Data page (the TUI keeps the same shape: a
 /// bounded slice of the newest lines, oldest first).
 public struct LogBuffer: Equatable, Sendable {

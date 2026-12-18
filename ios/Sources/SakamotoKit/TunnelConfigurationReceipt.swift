@@ -28,6 +28,7 @@ public struct TunnelConfigurationReceipt: Codable, Equatable, Sendable {
         normalized.experimentJSON = try options.experimentJSON.map(canonical)
         normalized.forceTailscaleDERP = options.forceTailscaleDERP == true
         normalized.locale = nil
+        normalized.validatedConfigSHA256 = nil
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
         return SHA256.hash(data: try encoder.encode(normalized)).map { String(format: "%02x", $0) }.joined()

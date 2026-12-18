@@ -127,6 +127,7 @@ public final class NETunnelController: TunnelControlling, @unchecked Sendable {
         try await loadProviderPreferences()
         var options = TunnelStartOptions(providerConfiguration: (manager.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration ?? [:]) ?? TunnelStartOptions(configContent: configContent)
         options.configContent = configContent
+        options.validatedConfigSHA256 = nil
         try await reload(options: options)
     }
 

@@ -19,6 +19,10 @@ import SakamotoKit
 // Generation reuses internal/gen through the combined Mobilegen bridge and
 // validates immutable candidate snapshots with Libbox before committing.
 // Raw links are masked in UI and never enter action messages.
+protocol ProfileIndexFlushChecking {
+    func flushProfileIndex() throws
+}
+
 @MainActor
 final class ConfigStore: ObservableObject {
     static let storageKey = "sakamoto.config.content"
@@ -122,6 +126,7 @@ final class ConfigStore: ObservableObject {
     private var cachedSourceBundle: SourceBundle?
 
     init(persistence: UserDefaults = .standard, keyStore: TailscaleAuthKeyStoring) {
+        MobilecoreConfigEditBridge.register()
         self.persistence = persistence
         self.keyStore = keyStore
         self.content = persistence.string(forKey: Self.storageKey) ?? ""
@@ -346,16 +351,11 @@ final class ConfigStore: ObservableObject {
         persistence.set(candidates.map(\.id), forKey: Self.profilesKey + ".ids")
         persistence.set(selection, forKey: Self.selectedProfileKey)
         do {
-            guard persistence.synchronize() else {
-                throw TunnelProfile.InvalidProfile("Could not save the configuration list. Check available storage and retry.")
-            }
+            try (persistence as? ProfileIndexFlushChecking)?.flushProfileIndex()
             if !newEntry { try commitManifest() }
         } catch {
             for (key, value) in zip(keys, previous) {
                 if let value { persistence.set(value, forKey: key) } else { persistence.removeObject(forKey: key) }
-            }
-            guard persistence.synchronize() else {
-                throw TunnelProfile.InvalidProfile("Could not confirm the saved configuration list. Check available storage and reopen Config to retry.")
             }
             if newEntry, let stagedManifest { try FileManager.default.removeItem(at: stagedManifest.target) }
             throw error
@@ -557,6 +557,10 @@ final class ConfigStore: ObservableObject {
     }
 
     private func prepare(_ profile: TunnelProfile, installRuleFiles: Bool = true) throws -> String {
+        try prepareWithPreflight(profile, installRuleFiles: installRuleFiles).config
+    }
+
+    private func prepareWithPreflight(_ profile: TunnelProfile, installRuleFiles: Bool = true) throws -> (config: String, validatedSHA256: String) {
         guard UUID(uuidString: profile.id) != nil else { throw TunnelProfile.InvalidProfile("Invalid configuration identifier") }
         if let revision = profile.ruleRevisionID, UUID(uuidString: revision) == nil { throw TunnelProfile.InvalidProfile("Invalid rule snapshot identifier") }
         let root = try AppPaths.sharedDirectory().appendingPathComponent(profile.ruleRevisionID.map { "RuleSnapshots/\($0)" } ?? "Profiles/\(profile.id)", isDirectory: true)
@@ -586,7 +590,7 @@ final class ConfigStore: ObservableObject {
         if let error { throw error }
         _ = LibboxCheckConfig(config, &error)
         if let error { throw error }
-        return config
+        return (config, TunnelConfigPreflight.sha256Hex(of: config))
     }
 
     var experimentSettings: ExperimentSettings {
@@ -793,16 +797,27 @@ final class ConfigStore: ObservableObject {
     }
 
     func connectionOptions() throws -> TunnelStartOptions {
+        guard let profile = selectedProfile, !profile.config.isEmpty else {
+            throw TunnelProfile.InvalidProfile("Generate the selected sources in Config before connecting.")
+        }
         let settings = experimentSettings
         try settings.validate()
         let raw = String(decoding: try JSONEncoder().encode(settings), as: UTF8.self)
         // Preparation checks the imported rules before adding device-owned DNS rules.
-        let runtime = try TailscaleConfigInjection.withoutAuthKey(connectionContent())
+        let prepared = try prepareWithPreflight(profile)
+        let runtime = try TailscaleConfigInjection.withoutAuthKey(prepared.config)
         if TailscaleEndpointProvisioning.isEnabled(in: runtime) {
             _ = try keyStore.readAuthKey() // Migrate legacy credentials for the selected endpoint.
         }
-        return TunnelStartOptions(configContent: runtime, profileID: selectedProfileID, experimentJSON: raw,
-                                  forceTailscaleDERP: selectedProfile?.forceTailscaleDERP, routeSourceVersion: 1)
+        let validatedConfigSHA256 = runtime == prepared.config ? prepared.validatedSHA256 : nil
+        return TunnelStartOptions(
+            configContent: runtime,
+            profileID: selectedProfileID,
+            experimentJSON: raw,
+            forceTailscaleDERP: selectedProfile?.forceTailscaleDERP,
+            routeSourceVersion: 1,
+            validatedConfigSHA256: validatedConfigSHA256
+        )
     }
 
     func matchesConnectionOptions(_ options: TunnelStartOptions) -> Bool {

@@ -19,10 +19,10 @@ final class ProviderExperimentRunner {
     private var client: LibboxCommandClient?
     private var handler: ExperimentCommandHandler?
     /// Fences callbacks: only the newest command-client attachment is heard.
-    private var attachment: UInt64 = 0
+    private var attachment: UInt64 = 0 { didSet { syncConnectionGate() } }
     private var attachmentObservesEvidence = false
     /// OS memory pressure pauses Connections/Log evidence, not fallback.
-    private var memoryPressure: Bool
+    private var memoryPressure: Bool { didSet { syncConnectionGate() } }
     /// True while a connected attachment carries Connections/Log evidence.
     private(set) var evidenceAttached = false
     private var monitor: Task<Void, Never>?
@@ -36,9 +36,10 @@ final class ProviderExperimentRunner {
     private var tracker: MobileexperimentExperimentTracker?
     private(set) var groups: [ExperimentGroup] = []
     private var mode = ""
-    private(set) var connected = false
-    private var stopped = false
-    private var busy = false
+    private(set) var connected = false { didSet { syncConnectionGate() } }
+    private var stopped = false { didSet { syncConnectionGate() } }
+    private var busy = false { didSet { syncConnectionGate() } }
+    nonisolated let connectionGate: ExperimentConnectionGate
     private var firstLogs = true
     private var roundAt = Date.distantPast
     private var recovery = ExperimentRecovery()
@@ -61,6 +62,7 @@ final class ProviderExperimentRunner {
         _ = try ExperimentFiles.directory(profileID: profileID, root: root)
         self.profileID = profileID; self.settings = settings; self.memoryPressure = memoryPressure
         self.root = root; self.apply = apply; self.recoveryCommands = recoveryCommands; self.prober = prober
+        self.connectionGate = ExperimentConnectionGate(learningEnabled: settings.learningEnabled, profileID: profileID)
         var proxyError: NSError?
         proxyTag = settings.learningEnabled ? MobileexperimentProxyOutbound(content, &proxyError) : ""
         if let proxyError { throw proxyError }
@@ -70,6 +72,7 @@ final class ProviderExperimentRunner {
             tracker = MobileexperimentNewExperimentTracker(Int32(settings.threshold), &error)
             if let error { throw error }
         }
+        syncConnectionGate()
     }
 
     static func prepared(_ options: TunnelStartOptions, root: URL) throws -> (String, ExperimentSettings?) {
@@ -154,7 +157,7 @@ final class ProviderExperimentRunner {
         options.statusInterval = 5_000_000_000
         attachment &+= 1
         attachmentObservesEvidence = evidence
-        let handler = ExperimentCommandHandler(owner: self, attachment: attachment)
+        let handler = ExperimentCommandHandler(owner: self, gate: connectionGate, attachment: attachment)
         self.handler = handler
         client = LibboxNewCommandClient(handler, options)
         if let client {
@@ -165,6 +168,16 @@ final class ProviderExperimentRunner {
                 settleFor: { seconds in try await Task.sleep(nanoseconds: UInt64(seconds) * NSEC_PER_SEC) }
             )
         }
+    }
+
+    private func syncConnectionGate() {
+        connectionGate.update(
+            attachment: attachment,
+            connected: connected,
+            busy: busy,
+            memoryPressure: memoryPressure,
+            stopped: stopped
+        )
     }
 
     fileprivate func isCurrent(_ value: UInt64) -> Bool { value == attachment && !stopped }
@@ -306,7 +319,7 @@ final class ProviderExperimentRunner {
             activeCheck = nil; check.cancel()
             if let report = try? JSONDecoder().decode(ExperimentLearningResult.self, from: Data(check.reportJSON().utf8)) {
                 state.history = Array((state.history + [report]).suffix(50))
-                status(report.domain + ": " + report.detail)
+                status(report.domain + ": " + report.detail, forceWrite: true)
             }
         }
         do {
@@ -427,7 +440,8 @@ final class ProviderExperimentRunner {
             }
         }
     }
-    private func status(_ message: String) {
+    private func status(_ message: String, forceWrite: Bool = false) {
+        guard forceWrite || state.status != message else { return }
         state.status = message; state.updatedAt = Date()
         do { try ExperimentFiles.write(state, profileID: profileID, root: root) }
         catch { TunnelDiagnostics.record(stage: "Experiment persistence", error: error) }
@@ -436,8 +450,13 @@ final class ProviderExperimentRunner {
 
 private final class ExperimentCommandHandler: NSObject, LibboxCommandClientHandlerProtocol, @unchecked Sendable {
     private weak var owner: ProviderExperimentRunner?
+    private let gate: ExperimentConnectionGate
     private let attachment: UInt64
-    init(owner: ProviderExperimentRunner, attachment: UInt64) { self.owner = owner; self.attachment = attachment }
+    init(owner: ProviderExperimentRunner, gate: ExperimentConnectionGate, attachment: UInt64) {
+        self.owner = owner
+        self.gate = gate
+        self.attachment = attachment
+    }
     /// Deliver on the main actor only while this attachment is current.
     private func deliver(_ body: @escaping @MainActor (ProviderExperimentRunner) -> Void) {
         let attachment = attachment
@@ -446,8 +465,14 @@ private final class ExperimentCommandHandler: NSObject, LibboxCommandClientHandl
             body(owner)
         }
     }
-    func connected() { deliver { $0.availability(true) } }
-    func disconnected(_ message: String?) { deliver { $0.availability(false) } }
+    func connected() {
+        gate.setConnected(true, forAttachment: attachment)
+        deliver { $0.availability(true) }
+    }
+    func disconnected(_ message: String?) {
+        gate.setConnected(false, forAttachment: attachment)
+        deliver { $0.availability(false) }
+    }
     func setDefaultLogLevel(_ level: Int32) {}
     func clearLogs() {}
     func writeStatus(_ message: LibboxStatusMessage?) {}
@@ -485,6 +510,7 @@ private final class ExperimentCommandHandler: NSObject, LibboxCommandClientHandl
     /// and a context switch in the memory-limited extension.
     func write(_ events: LibboxConnectionEvents?) {
         guard events?.reset == false else { return }
+        guard gate.shouldObserve(attachment: attachment) else { return }
         let iterator = events?.iterator()
         var batch: [ConnectionObservation] = []
         while iterator?.hasNext() == true {

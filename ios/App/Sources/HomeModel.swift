@@ -83,7 +83,16 @@ final class HomeModel: ObservableObject {
         self.tunnel = tunnel
         self.commanding = commanding
         self.store = store
-        storeUpdates = store.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
+        storeUpdates = HomeStoreObservation.changes(
+            profiles: store.$profiles,
+            selectedProfileID: store.$selectedProfileID,
+            applying: store.$applying,
+            generating: store.$generating,
+            content: store.$content,
+            configState: store.$configState,
+            profileError: store.$profileError
+        )
+        .sink { [weak self] _ in self?.objectWillChange.send() }
     }
 
     /// One-time activation from the view: provider snapshot, tunnel

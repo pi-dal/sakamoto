@@ -16,6 +16,9 @@ public struct ProxyChainSettings: Codable, Equatable, Sendable {
     }
 
     public static func importedChain(in config: String) -> ProxyChainSettings? {
+        if let bridge = ConfigEditBridge.current {
+            return (try? bridge.importedProxyChain(config)) ?? nil
+        }
         guard let root = try? JSONSerialization.jsonObject(with: Data(config.utf8)) as? [String: Any],
               let outbounds = root["outbounds"] as? [[String: Any]] else { return nil }
         let route = root["route"] as? [String: Any] ?? [:]
@@ -26,7 +29,13 @@ public struct ProxyChainSettings: Codable, Equatable, Sendable {
     }
 
     public static func unchainedImportedConfig(_ config: String) throws -> String {
-        guard let chain = importedChain(in: config), var root = try JSONSerialization.jsonObject(with: Data(config.utf8)) as? [String: Any] else { return config }
+        if let bridge = ConfigEditBridge.current {
+            return try bridge.unchainConfig(config)
+        }
+        guard var root = try JSONSerialization.jsonObject(with: Data(config.utf8)) as? [String: Any] else {
+            throw TunnelProfile.InvalidProfile("Configuration JSON must be an object.")
+        }
+        guard let chain = importedChain(in: config) else { return config }
         var outbounds = root["outbounds"] as? [[String: Any]] ?? []
         for index in outbounds.indices where outbounds[index]["tag"] as? String == chain.exit { outbounds[index].removeValue(forKey: "detour") }
         root["outbounds"] = outbounds
@@ -42,6 +51,9 @@ public struct ProxyChainSettings: Codable, Equatable, Sendable {
 
     public func applying(to config: String) throws -> String {
         guard enabled else { return config }
+        if let bridge = ConfigEditBridge.current {
+            return try bridge.applyProxyChain(config, upstream, exit)
+        }
         guard var root = try JSONSerialization.jsonObject(with: Data(config.utf8)) as? [String: Any],
               var outbounds = root["outbounds"] as? [[String: Any]],
               let exitIndex = outbounds.firstIndex(where: { $0["tag"] as? String == exit && Self.isChainable($0) }),

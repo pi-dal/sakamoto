@@ -42,6 +42,7 @@ final class LibboxCoreCommanding: CoreCommanding, @unchecked Sendable {
     /// waits the server out (handler-bound clients retry internally ~3s);
     /// this covers "tunnel not up at all yet".
     private static let reconnectDelayNanos: UInt64 = 2 * NSEC_PER_SEC
+    private static let connectionCoalesceWindowNanos: UInt64 = 100 * NSEC_PER_MSEC
     private let lock = NSLock()
     private var client: LibboxCommandClient?
     private var clientHandler: GroupStreamHandler?
@@ -60,7 +61,8 @@ final class LibboxCoreCommanding: CoreCommanding, @unchecked Sendable {
     private var failedTests: [String: Int64] = [:]
     private var measurementTimes: [String: Int64] = [:]
     private var testSignals: [String: [UUID: AsyncStream<Void>.Continuation]] = [:]
-    private var connectionTable = ConnectionTable()
+    private var connectionCoalescer = ConnectionStreamCoalescer()
+    private var connectionFlushTask: Task<Void, Never>?
     private var logBuffer = LogBuffer()
 
     private let availabilityBroadcaster = Broadcaster<Bool>()
@@ -155,8 +157,9 @@ final class LibboxCoreCommanding: CoreCommanding, @unchecked Sendable {
     private func detachDetailsLocked() -> LibboxCommandClient? {
         let old = detailClient
         detailClient = nil; detailHandler = nil
-        connectionTable = ConnectionTable()
-        connectionsBroadcaster.yield([])
+        connectionFlushTask?.cancel()
+        connectionFlushTask = nil
+        connectionsBroadcaster.yield(connectionCoalescer.reset())
         return old
     }
 
@@ -170,6 +173,9 @@ final class LibboxCoreCommanding: CoreCommanding, @unchecked Sendable {
         guard detailHandler === handler else { lock.unlock(); return }
         let old = detailClient
         detailClient = nil; detailHandler = nil
+        connectionFlushTask?.cancel()
+        connectionFlushTask = nil
+        connectionCoalescer.cancelPendingFlush()
         lock.unlock()
         Task.detached(priority: .utility) { [weak self] in
             try? old?.disconnect()
@@ -354,10 +360,11 @@ final class LibboxCoreCommanding: CoreCommanding, @unchecked Sendable {
             try client.closeConnection(id)
         }
         lock.lock()
-        connectionTable.remove(id: id)
-        let records = connectionTable.sortedByRecent()
-        lock.unlock()
+        connectionFlushTask?.cancel()
+        connectionFlushTask = nil
+        let records = connectionCoalescer.remove(id: id)
         connectionsBroadcaster.yield(records)
+        lock.unlock()
     }
 
     // MARK: CoreCommanding streams
@@ -457,11 +464,31 @@ final class LibboxCoreCommanding: CoreCommanding, @unchecked Sendable {
         }
         guard !mapped.isEmpty || events.reset else { return }
         lock.lock()
-        guard detailHandler === source, dataVisible, active, foreground else { lock.unlock(); return }
-        connectionTable.apply(mapped, reset: events.reset)
-        let records = connectionTable.sortedByRecent()
+        defer { lock.unlock() }
+        guard detailHandler === source, dataVisible, active, foreground else { return }
+        switch connectionCoalescer.apply(mapped, reset: events.reset) {
+        case .none, .coalesced:
+            break
+        case .publishNow(let records):
+            connectionFlushTask?.cancel()
+            connectionFlushTask = nil
+            connectionsBroadcaster.yield(records)
+        case .scheduleFlush(let epoch):
+            connectionFlushTask?.cancel()
+            connectionFlushTask = Task.detached(priority: .utility) { [weak self] in
+                do { try await Task.sleep(nanoseconds: Self.connectionCoalesceWindowNanos) } catch { return }
+                self?.flushCoalescedConnections(epoch: epoch)
+            }
+        }
+    }
+
+    private func flushCoalescedConnections(epoch: UInt64) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard detailHandler != nil, dataVisible, active, foreground else { return }
+        guard let records = connectionCoalescer.flush(epoch: epoch) else { return }
+        connectionFlushTask = nil
         connectionsBroadcaster.yield(records)
-        lock.unlock()
     }
 
     fileprivate func handleLogs(_ messageList: LibboxLogIteratorProtocol?, source: GroupStreamHandler) {
@@ -584,6 +611,10 @@ final class LibboxCoreCommanding: CoreCommanding, @unchecked Sendable {
         try await Task.detached(priority: .userInitiated) {
             try block()
         }.value
+    }
+
+    deinit {
+        connectionFlushTask?.cancel()
     }
 }
 

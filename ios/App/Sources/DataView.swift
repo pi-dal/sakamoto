@@ -31,6 +31,7 @@ final class DataModel: ObservableObject {
     /// Number of rows shown before "… N more" (TUI caps the same way).
     static let visibleConnectionRows = 8
     static let visibleLogLines = 6
+    private static let persistedLogFormatter = ISO8601DateFormatter()
 
     init(commanding: CoreCommanding?) {
         self.commanding = commanding
@@ -92,8 +93,7 @@ final class DataModel: ObservableObject {
     }
 
     private static func persistedLogs() -> [String] {
-        let formatter = ISO8601DateFormatter()
-        return TunnelDiagnostics.history().map { "\(formatter.string(from: $0.date)) [\($0.stage)] \($0.message)" }
+        TunnelDiagnostics.history().map { "\(persistedLogFormatter.string(from: $0.date)) [\($0.stage)] \($0.message)" }
     }
 
     func deactivate() {

@@ -100,6 +100,7 @@ open class SakamotoPacketTunnelProvider: NEPacketTunnelProvider {
     // MARK: Lifecycle (mirrors sing-box-for-apple ExtensionProvider)
 
     override open func startTunnel(options startOptions: [String: NSObject]?) async throws {
+        MobilecoreConfigEditBridge.register()
         operationGate.start()
         TunnelDiagnostics.clear()
         TunnelRuntimeEvidence.record(stage: "VPN startup", message: "Provider launched")
@@ -214,7 +215,7 @@ open class SakamotoPacketTunnelProvider: NEPacketTunnelProvider {
             let retainedContent = try checkedNativeValue { recoverySession.retainedConfig($0) }
             let retainedMetadata = try checkedNativeValue { recoverySession.retainedMetadata($0) }
             var retained = try JSONDecoder().decode(TunnelStartOptions.self, from: Data(retainedMetadata.utf8))
-            retained.configContent = retainedContent; retained.experimentJSON = nil
+            retained.configContent = retainedContent; retained.experimentJSON = nil; retained.validatedConfigSHA256 = nil
             try checkRecoveryProfile(options, retained)
             let (requested, _) = try await ProviderExperimentRunner.prepared(options, root: URL(fileURLWithPath: sharedDirectory))
             try checkRecoveryDNS(current: requested, retained: retainedContent)
@@ -336,6 +337,7 @@ open class SakamotoPacketTunnelProvider: NEPacketTunnelProvider {
             do {
                 var options = tunnelStartOptions ?? TunnelStartOptions(configContent: content)
                 options.configContent = content
+                options.validatedConfigSHA256 = nil
                 try await applyProfile(options)
                 TunnelDiagnostics.clear()
                 return try? TunnelResponse(ok: true).encode()
@@ -478,9 +480,13 @@ open class SakamotoPacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     @MainActor private func applyProfileUnderGate(_ input: TunnelStartOptions, replacing: TunnelConfigurationReceipt?, ticket: UInt64) async throws {
+        MobilecoreConfigEditBridge.register()
         try input.validateRouteSource()
         var options = input
         options.configContent = try TailscaleConfigInjection.withoutAuthKey(input.configContent)
+        if options.configContent != input.configContent {
+            options.validatedConfigSHA256 = nil
+        }
         if let replacing, appliedReceipt != replacing { throw ProviderStartupError("VPN configuration changed before rollback") }
         let root = URL(fileURLWithPath: try Paths.sharedDirectory())
         let fingerprint = try? TunnelRuntimeFingerprint.make(options: options, baseDirectory: root)
@@ -490,13 +496,28 @@ open class SakamotoPacketTunnelProvider: NEPacketTunnelProvider {
         }
         let (content, settings) = try ProviderExperimentRunner.prepared(options, root: root)
         // Preflight before closing the previous monitor or service. The check
-        // builds a second box next to the running one; record its peak cost so
-        // device evidence can decide whether it should move to the app.
+        // builds a second box next to the running one; skip it during live
+        // reload when the app already preflight-validated these exact bytes.
         let preflightBefore = TunnelRuntimeEvidence.memoryBytes()
-        var error: NSError?
-        _ = LibboxCheckConfig(content, &error)
-        TunnelRuntimeEvidence.record(stage: "Apply preflight", message: "before_bytes=\(preflightBefore.map(String.init) ?? "unavailable"); valid=\(error == nil)")
-        if let error { throw error }
+        let isLiveReload = commandServer?.isServiceRunning() == true
+        if TunnelConfigPreflight.canSkipInExtensionCheck(
+            content: content,
+            options: options,
+            isLiveReload: isLiveReload
+        ) {
+            TunnelRuntimeEvidence.record(
+                stage: "Apply preflight",
+                message: "before_bytes=\(preflightBefore.map(String.init) ?? "unavailable"); skipped=app_preflight; valid=true"
+            )
+        } else {
+            var error: NSError?
+            _ = LibboxCheckConfig(content, &error)
+            TunnelRuntimeEvidence.record(
+                stage: "Apply preflight",
+                message: "before_bytes=\(preflightBefore.map(String.init) ?? "unavailable"); valid=\(error == nil)"
+            )
+            if let error { throw error }
+        }
         let rollback = TunnelLiveReplacement(previous: tunnelStartOptions, receipt: appliedReceipt)
         let previousFingerprint = appliedFingerprint
         var capturedContent = content
@@ -653,6 +674,7 @@ open class SakamotoPacketTunnelProvider: NEPacketTunnelProvider {
         }
         var options = tunnelStartOptions ?? TunnelStartOptions(configContent: content)
         options.configContent = content
+        options.validatedConfigSHA256 = nil
         try await applyProfile(options)
     }
 
