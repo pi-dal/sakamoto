@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,8 +15,35 @@ import (
 	"github.com/pi-dal/sakamoto/internal/config"
 	"github.com/pi-dal/sakamoto/internal/core"
 	"github.com/pi-dal/sakamoto/internal/sbclient"
+	"github.com/pi-dal/sakamoto/pkg/regionaldns"
 	"github.com/sagernet/sing-box/daemon"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
+
+const conflictCacheTTL = 30 * time.Second
+
+type fileStatKey struct {
+	exists  bool
+	modTime time.Time
+	size    int64
+}
+
+type configCacheEntry struct {
+	valid   bool
+	modTime time.Time
+	size    int64
+	cfg     *config.Config
+	hash    string
+}
+
+type regionalDNSCacheEntry struct {
+	valid       bool
+	yamlStat    fileStatKey
+	jsonStat    fileStatKey
+	regionalDNS regionaldns.Profile
+	needed      bool
+}
 
 // Options bounds observation and allows isolated end-to-end service fixtures.
 type Options struct {
@@ -58,21 +86,35 @@ type Snapshot struct {
 // Controller owns observations and operations independently of any panel.
 // Run is called once. Closing its context never sends a disconnect command.
 type Controller struct {
-	path                  string
-	opts                  Options
-	mu                    sync.Mutex
-	operation             sync.Mutex
-	state                 Snapshot
-	changes               chan struct{}
-	visible               bool
-	visibilityChanged     chan struct{}
-	observerCancel        context.CancelFunc
-	refreshRequested      chan struct{}
-	epoch                 uint64
-	testStarted           map[string]time.Time
-	connectionsVisible    bool
-	connectionsChanged    chan struct{}
-	connectionsGeneration uint64
+	path                   string
+	opts                   Options
+	mu                     sync.Mutex
+	cacheMu                sync.Mutex
+	operation              sync.Mutex
+	state                  Snapshot
+	changes                chan struct{}
+	visible                bool
+	visibilityChanged      chan struct{}
+	observerCancel         context.CancelFunc
+	refreshRequested       chan struct{}
+	epoch                  uint64
+	testStarted            map[string]time.Time
+	connectionsVisible     bool
+	connectionsChanged     chan struct{}
+	connectionsGeneration  uint64
+	liveClient             *sbclient.Client
+	liveClientEpoch        uint64
+	cfgCache               configCacheEntry
+	regionalCache          regionalDNSCacheEntry
+	conflictCached         bool
+	conflictValue          bool
+	conflictCheckedAt      time.Time
+	conflictLastService    core.ServiceState
+	conflictLastUnverified bool
+	conflictGen            uint64
+	nowFn                  func() time.Time
+	loadConfigFn           func(string) (*config.Config, error)
+	needsRegionalDNSFn     func(*config.Config, string) bool
 }
 
 func New(path string, opts Options) *Controller {
@@ -134,6 +176,8 @@ func (c *Controller) SetVisible(visible bool) {
 				c.observerCancel()
 			}
 			c.epoch++
+			c.liveClient = nil
+			c.invalidateConflictCacheLocked()
 			c.state.Observing = false
 			c.state.APIReady = false
 			c.state.Groups = nil
@@ -143,6 +187,8 @@ func (c *Controller) SetVisible(visible bool) {
 			c.state.ProbePath = ""
 			c.state.Traffic = Traffic{}
 			clearConnections(&c.state)
+		} else {
+			c.invalidateConflictCacheLocked()
 		}
 		close(c.visibilityChanged)
 		c.visibilityChanged = make(chan struct{})
@@ -260,24 +306,190 @@ func (c *Controller) startObservers(ctx context.Context, cfg *config.Config, epo
 	return cancel
 }
 
-func (c *Controller) refresh(ctx context.Context) (*config.Config, string) {
+func (c *Controller) now() time.Time {
+	if c.nowFn != nil {
+		return c.nowFn()
+	}
+	return time.Now()
+}
+
+func (c *Controller) invalidateConflictCacheLocked() {
+	c.conflictGen++
+	c.conflictCached = false
+}
+
+func (c *Controller) invalidateConflictCache() {
+	c.mu.Lock()
+	c.invalidateConflictCacheLocked()
+	c.mu.Unlock()
+}
+
+func (c *Controller) setLiveClient(client *sbclient.Client, epoch uint64) {
+	c.mu.Lock()
+	if c.epoch == epoch && c.visible {
+		c.liveClient = client
+		c.liveClientEpoch = epoch
+	}
+	c.mu.Unlock()
+}
+
+func (c *Controller) clearLiveClient(client *sbclient.Client) {
+	c.mu.Lock()
+	if c.liveClient == client {
+		c.liveClient = nil
+	}
+	c.mu.Unlock()
+}
+
+func (c *Controller) currentLiveClient() *sbclient.Client {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.liveClient == nil || c.liveClientEpoch != c.epoch || !c.visible {
+		return nil
+	}
+	return c.liveClient
+}
+
+func statFileKey(path string) fileStatKey {
+	st, err := os.Stat(path)
+	if err != nil {
+		return fileStatKey{}
+	}
+	return fileStatKey{exists: true, modTime: st.ModTime(), size: st.Size()}
+}
+
+func (c *Controller) loadCachedConfig() (*config.Config, string, bool, error) {
+	st, statErr := os.Stat(c.path)
+	if statErr == nil {
+		c.cacheMu.Lock()
+		cached := c.cfgCache
+		c.cacheMu.Unlock()
+		if cached.valid && st.ModTime().Equal(cached.modTime) && st.Size() == cached.size {
+			return cached.cfg, cached.hash, true, nil
+		}
+	}
 	raw, fileErr := os.ReadFile(c.path)
-	cfg, loadErr := config.Load(c.path)
+	loadFn := c.loadConfigFn
+	if loadFn == nil {
+		loadFn = config.Load
+	}
+	cfg, loadErr := loadFn(c.path)
 	ready := fileErr == nil && loadErr == nil
+	if !ready {
+		c.cacheMu.Lock()
+		c.cfgCache = configCacheEntry{}
+		c.cacheMu.Unlock()
+		return cfg, "", false, loadErr
+	}
+	sum := sha256.Sum256(raw)
+	hash := fmt.Sprintf("%x", sum)
+	if statErr == nil {
+		if stAfter, errAfter := os.Stat(c.path); errAfter == nil && stAfter.ModTime().Equal(st.ModTime()) && stAfter.Size() == st.Size() {
+			c.cacheMu.Lock()
+			c.cfgCache = configCacheEntry{
+				valid:   true,
+				modTime: stAfter.ModTime(),
+				size:    stAfter.Size(),
+				cfg:     cfg,
+				hash:    hash,
+			}
+			c.cacheMu.Unlock()
+		}
+	}
+	return cfg, hash, true, nil
+}
+
+func (c *Controller) loadAPIConfig() (*config.Config, error) {
+	cfg, _, _, err := c.loadCachedConfig()
+	if err != nil {
+		return nil, err
+	}
+	return cfg, nil
+}
+
+func (c *Controller) cachedRegionalDNSCheck(cfg *config.Config, path string, check func(*config.Config, string) bool) bool {
+	if cfg == nil {
+		return false
+	}
+	if c.needsRegionalDNSFn != nil {
+		check = c.needsRegionalDNSFn
+	}
+	yamlKey := statFileKey(path)
+	jsonKey := statFileKey(filepath.Join(filepath.Dir(path), "config.json"))
+	cacheable := yamlKey.exists || path != config.DefaultPath()
+	if cacheable {
+		c.cacheMu.Lock()
+		entry := c.regionalCache
+		c.cacheMu.Unlock()
+		if entry.valid && entry.yamlStat == yamlKey && entry.jsonStat == jsonKey && entry.regionalDNS == cfg.RegionalDNS {
+			return entry.needed
+		}
+	}
+	needed := check(cfg, path)
+	if cacheable {
+		c.cacheMu.Lock()
+		c.regionalCache = regionalDNSCacheEntry{
+			valid:       true,
+			yamlStat:    yamlKey,
+			jsonStat:    jsonKey,
+			regionalDNS: cfg.RegionalDNS,
+			needed:      needed,
+		}
+		c.cacheMu.Unlock()
+	}
+	return needed
+}
+
+func (c *Controller) checkConflictLive(ctx context.Context, service core.ServiceState, unverified bool) bool {
+	c.mu.Lock()
+	gen := c.conflictGen
+	c.mu.Unlock()
+	val := c.opts.ConflictCheck(ctx)
+	c.mu.Lock()
+	if c.conflictGen == gen {
+		c.conflictCached = true
+		c.conflictValue = val
+		c.conflictCheckedAt = c.now()
+		c.conflictLastService = service
+		c.conflictLastUnverified = unverified
+	}
+	c.mu.Unlock()
+	return val
+}
+
+func (c *Controller) refresh(ctx context.Context) (*config.Config, string) {
+	cfg, cfgHash, ready, _ := c.loadCachedConfig()
 	if c.opts.ExternalCore {
-		return c.refreshExternal(ctx, cfg, ready, raw)
+		return c.refreshExternal(ctx, cfg, ready, cfgHash)
 	}
 	var (
-		conflict bool
-		wg       sync.WaitGroup
+		conflict          bool
+		conflictFromCache bool
+		conflictGen       uint64
+		prevService       core.ServiceState
+		prevUnverified    bool
+		wg                sync.WaitGroup
 	)
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		checkCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		defer cancel()
-		conflict = c.opts.ConflictCheck(checkCtx)
-	}()
+	c.mu.Lock()
+	now := c.now()
+	if c.conflictCached && now.Sub(c.conflictCheckedAt) < conflictCacheTTL {
+		conflict = c.conflictValue
+		conflictFromCache = true
+		prevService = c.conflictLastService
+		prevUnverified = c.conflictLastUnverified
+	} else {
+		conflictGen = c.conflictGen
+	}
+	c.mu.Unlock()
+	if !conflictFromCache {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			checkCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			defer cancel()
+			conflict = c.opts.ConflictCheck(checkCtx)
+		}()
+	}
 	reply, err := runtimeStatus(ctx, c.path)
 	service := core.ServiceUnavailable
 	dns, pid := "", ""
@@ -304,9 +516,30 @@ func (c *Controller) refresh(ctx context.Context) (*config.Config, string) {
 	}
 	known, supported, fallback := false, false, false
 	if !c.opts.ExternalCore && service != core.ServiceUnavailable {
-		known, supported, fallback = runtimeRecoveryStatus(ctx, c.path)
+		known, supported, fallback = runtimeRecoveryStatus(ctx, c.path, cfg, c.cachedRegionalDNSCheck)
 	}
 	wg.Wait()
+	c.mu.Lock()
+	unverified := service == core.ServiceRunning && c.state.Probe == core.ProbeUnverified
+	c.mu.Unlock()
+	if conflictFromCache {
+		if service != prevService || (service == core.ServiceRunning && unverified != prevUnverified) {
+			c.invalidateConflictCache()
+			checkCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			conflict = c.checkConflictLive(checkCtx, service, unverified)
+			cancel()
+		}
+	} else if ctx.Err() == nil {
+		c.mu.Lock()
+		if c.conflictGen == conflictGen {
+			c.conflictCached = true
+			c.conflictValue = conflict
+			c.conflictCheckedAt = c.now()
+			c.conflictLastService = service
+			c.conflictLastUnverified = unverified
+		}
+		c.mu.Unlock()
+	}
 	c.update(func(s *Snapshot) {
 		if !c.visible || ctx.Err() != nil {
 			return
@@ -333,10 +566,10 @@ func (c *Controller) refresh(ctx context.Context) (*config.Config, string) {
 	if service != core.ServiceRunning || !ready {
 		return cfg, ""
 	}
-	return cfg, fmt.Sprintf("%x:%s", sha256.Sum256(raw), pid)
+	return cfg, fmt.Sprintf("%s:%s", cfgHash, pid)
 }
 
-func (c *Controller) refreshExternal(ctx context.Context, cfg *config.Config, ready bool, raw []byte) (*config.Config, string) {
+func (c *Controller) refreshExternal(ctx context.Context, cfg *config.Config, ready bool, cfgHash string) (*config.Config, string) {
 	service := core.ServiceUnavailable
 	if ready {
 		probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
@@ -369,7 +602,7 @@ func (c *Controller) refreshExternal(ctx context.Context, cfg *config.Config, re
 	if service != core.ServiceRunning {
 		return cfg, ""
 	}
-	return cfg, fmt.Sprintf("external:%x", sha256.Sum256(raw))
+	return cfg, fmt.Sprintf("external:%s", cfgHash)
 }
 
 func (c *Controller) watchProbe(ctx context.Context, cfg *config.Config, epoch uint64) {
@@ -432,6 +665,8 @@ func (c *Controller) streamAPI(ctx context.Context, client *sbclient.Client, epo
 		return
 	}
 	c.updateSession(epoch, func(s *Snapshot) { s.Mode = mode.CurrentMode; s.Modes = append([]string(nil), mode.ModeList...) })
+	c.setLiveClient(client, epoch)
+	defer c.clearLiveClient(client)
 	trafficDone := make(chan struct{})
 	go func() { defer close(trafficDone); c.watchTraffic(ctx, client, epoch) }()
 	defer func() { cancel(); <-trafficDone }()
@@ -562,6 +797,7 @@ func (c *Controller) Connect(ctx context.Context) error {
 		return errors.New("the core is managed by an external service")
 	}
 	return c.perform(ctx, "Connecting", func(ctx context.Context) error {
+		defer c.invalidateConflictCache()
 		if !c.Snapshot().ConfigReady {
 			return errors.New("configuration is missing or invalid")
 		}
@@ -583,6 +819,7 @@ func (c *Controller) Disconnect(ctx context.Context) error {
 		return errors.New("the core is managed by an external service")
 	}
 	return c.perform(ctx, "Disconnecting", func(ctx context.Context) error {
+		defer c.invalidateConflictCache()
 		reply, err := runtimeDisconnect(ctx, c.path)
 		if err != nil {
 			return err
@@ -593,27 +830,47 @@ func (c *Controller) Disconnect(ctx context.Context) error {
 		return nil
 	})
 }
+
+func isSharedClientTransportError(err error) bool {
+	if errors.Is(err, io.EOF) {
+		return true
+	}
+	switch status.Code(err) {
+	case codes.Canceled, codes.Unavailable, codes.DeadlineExceeded:
+		return true
+	default:
+		return false
+	}
+}
+
 func (c *Controller) withAPI(ctx context.Context, fn func(context.Context, *sbclient.Client) error) error {
 	if !c.Snapshot().APIReady {
 		return errors.New("native API is unavailable")
 	}
-	cfg, err := config.Load(c.path)
+	actionCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if live := c.currentLiveClient(); live != nil {
+		err := fn(actionCtx, live)
+		if err == nil || actionCtx.Err() != nil || !isSharedClientTransportError(err) {
+			return err
+		}
+	}
+	cfg, err := c.loadAPIConfig()
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	client, err := sbclient.Dial(ctx, cfg.API.URL, cfg.API.Secret)
+	client, err := sbclient.Dial(actionCtx, cfg.API.URL, cfg.API.Secret)
 	if err != nil {
 		return err
 	}
 	defer client.Close()
-	return fn(ctx, client)
+	return fn(actionCtx, client)
 }
 func (c *Controller) SetMode(ctx context.Context, mode string) error {
 	return c.perform(ctx, "Changing mode", func(ctx context.Context) error {
+		knownModes := c.Snapshot().Modes
 		return c.withAPI(ctx, func(ctx context.Context, client *sbclient.Client) error {
-			observed, err := ApplyMode(ctx, client, mode)
+			observed, err := ApplyMode(ctx, client, mode, knownModes...)
 			if err == nil {
 				c.update(func(s *Snapshot) { s.Mode = observed })
 			}
@@ -623,41 +880,39 @@ func (c *Controller) SetMode(ctx context.Context, mode string) error {
 }
 func (c *Controller) SelectNode(ctx context.Context, group, tag string) error {
 	return c.perform(ctx, "Selecting node", func(ctx context.Context) error {
+		snapGroups := c.Snapshot().Groups
 		return c.withAPI(ctx, func(ctx context.Context, client *sbclient.Client) error {
-			groups, failures := client.SubscribeGroups(ctx)
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case err := <-failures:
-				return err
-			case value, ok := <-groups:
-				if !ok {
-					return errors.New("group stream ended")
-				}
-				return SelectNode(ctx, client, value.Group, group, tag)
+			if snapshotHasGroupOutbound(snapGroups, group, tag) {
+				return SelectNode(ctx, client, snapGroups, group, tag)
 			}
+			return SelectGroupOutbound(ctx, client, group, tag)
 		})
 	})
 }
 func (c *Controller) Test(ctx context.Context, tag string) error {
 	return c.perform(ctx, "Requesting latency test", func(ctx context.Context) error {
-		return c.withAPI(ctx, func(ctx context.Context, client *sbclient.Client) error {
-			found := false
-			for _, g := range c.Snapshot().Groups {
-				for _, item := range g.Items {
-					if item.Tag == tag {
-						found = true
-					}
+		snap := c.Snapshot()
+		if !snap.APIReady {
+			return errors.New("native API is unavailable")
+		}
+		found := false
+		for _, g := range snap.Groups {
+			for _, item := range g.Items {
+				if item.Tag == tag {
+					found = true
 				}
 			}
-			if !found {
-				return errors.New("node is unavailable")
-			}
-			start := time.Now().Truncate(time.Second).Add(time.Second)
-			c.update(func(s *Snapshot) { c.testStarted[tag] = start; s.Tests[tag] = core.NodeTesting })
-			if !wait(ctx, time.Until(start)) {
-				return ctx.Err()
-			}
+		}
+		if !found {
+			return errors.New("node is unavailable")
+		}
+		start := time.Now().Truncate(time.Second).Add(time.Second)
+		c.update(func(s *Snapshot) { c.testStarted[tag] = start; s.Tests[tag] = core.NodeTesting })
+		if !wait(ctx, time.Until(start)) {
+			c.update(func(s *Snapshot) { delete(c.testStarted, tag); s.Tests[tag] = core.NodeFailed })
+			return ctx.Err()
+		}
+		return c.withAPI(ctx, func(ctx context.Context, client *sbclient.Client) error {
 			if err := client.URLTest(ctx, tag); err != nil {
 				c.update(func(s *Snapshot) { delete(c.testStarted, tag); s.Tests[tag] = core.NodeFailed })
 				return err

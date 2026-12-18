@@ -95,7 +95,7 @@ func projectRepair(result svc.RepairResult, err error) (HealthReport, error) {
 	return report, err
 }
 
-func runtimeRecoveryStatus(ctx context.Context, path string) (known, supported, fallback bool) {
+func runtimeRecoveryStatus(ctx context.Context, path string, cfg *config.Config, checkRegionalDNS func(*config.Config, string, func(*config.Config, string) bool) bool) (known, supported, fallback bool) {
 	ctx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
 	defer cancel()
 	reply, err := svc.SendToContext(ctx, filepath.Join(filepath.Dir(path), svc.SockName), "info")
@@ -123,11 +123,19 @@ func runtimeRecoveryStatus(ctx context.Context, path string) (known, supported, 
 			supported = true
 		}
 	}
-	if cfg, err := config.Load(path); err == nil && cfg.ChainEnabled && (cfg.ChainExit != "" || cfg.SocksExit != "") && !chainSupported {
+	if cfg != nil && cfg.ChainEnabled && (cfg.ChainExit != "" || cfg.SocksExit != "") && !chainSupported {
 		supported = false
 	}
-	if cfg, err := config.Load(path); err == nil && svc.NeedsRegionalDNSService(cfg, path) && !slices.Contains(info.Capabilities, svc.RegionalDNSCapability) {
-		supported = false
+	if cfg != nil && !slices.Contains(info.Capabilities, svc.RegionalDNSCapability) {
+		needed := false
+		if checkRegionalDNS != nil {
+			needed = checkRegionalDNS(cfg, path, svc.NeedsRegionalDNSService)
+		} else {
+			needed = svc.NeedsRegionalDNSService(cfg, path)
+		}
+		if needed {
+			supported = false
+		}
 	}
 	return true, supported, info.Working.Present
 }

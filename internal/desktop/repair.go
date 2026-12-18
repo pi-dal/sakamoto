@@ -37,7 +37,7 @@ func (c *Controller) CheckHealth(ctx context.Context) error {
 		if c.opts.ExternalCore {
 			report = HealthReport{State: "unavailable", Summary: "Core API unavailable. Check the service and API settings."}
 			var cfg *config.Config
-			cfg, err = config.Load(c.path)
+			cfg, err = c.loadAPIConfig()
 			if err == nil {
 				var client *sbclient.Client
 				checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -86,6 +86,7 @@ func (c *Controller) RepairConfiguration(ctx context.Context, fallback bool) err
 }
 func (c *Controller) performRepair(ctx context.Context, name string, repair func(context.Context) (HealthReport, error)) error {
 	return c.perform(ctx, name, func(ctx context.Context) error {
+		defer c.invalidateConflictCache()
 		checkCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()
 		if c.opts.ConflictCheck(checkCtx) {
