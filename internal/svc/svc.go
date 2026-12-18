@@ -3,6 +3,7 @@ package svc
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -406,7 +407,8 @@ func (s *Server) startChecked(expected *exec.Cmd, generation int, guardGeneratio
 	if ctx.Err() != nil || recovery.Held(s.workDir) {
 		return "start canceled"
 	}
-	cmd.Stdout, cmd.Stderr = logWriter{s}, logWriter{s}
+	stdoutLog, stderrLog := newLogWriter(s), newLogWriter(s)
+	cmd.Stdout, cmd.Stderr = stdoutLog, stderrLog
 	if ctx.Err() != nil || recovery.Held(s.workDir) {
 		return "start canceled"
 	}
@@ -429,7 +431,7 @@ func (s *Server) startChecked(expected *exec.Cmd, generation int, guardGeneratio
 		s.dnsStatus = "starting"
 	}
 	s.mu.Unlock()
-	go s.waitLoop(cmd, done)
+	go s.waitLoop(cmd, done, stdoutLog.Flush, stderrLog.Flush)
 	if guard {
 		if err := s.protectDNS(ctx, dnsCfg, done); err != nil {
 			if ctx.Err() != nil {
@@ -574,8 +576,13 @@ func validatedAPIService(path string) (uint16, string, error) {
 }
 
 // waitLoop restarts unexpected exits with backoff; intentional stops are excluded.
-func (s *Server) waitLoop(cmd *exec.Cmd, done chan struct{}) {
+func (s *Server) waitLoop(cmd *exec.Cmd, done chan struct{}, flushes ...func()) {
 	err := cmd.Wait()
+	for _, flush := range flushes {
+		if flush != nil {
+			flush()
+		}
+	}
 	close(done)
 	s.appendLog(fmt.Sprintf("sing-box exited: %v", err))
 	s.mu.Lock()
@@ -670,13 +677,55 @@ func (s *Server) status() string {
 	return "disconnected"
 }
 
-type logWriter struct{ s *Server }
+// logWriter buffers bytes per stream until newline or Flush so partial chunks
+// and concurrent stdout/stderr writes never split or interleave log entries.
+type logWriter struct {
+	s   *Server
+	mu  sync.Mutex
+	buf []byte
+}
 
-func (w logWriter) Write(p []byte) (int, error) {
-	for _, l := range strings.Split(strings.TrimSpace(string(p)), "\n") {
-		if l != "" {
-			w.s.appendLog(l)
+func newLogWriter(s *Server) *logWriter { return &logWriter{s: s} }
+
+func (w *logWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.buf = append(w.buf, p...)
+	for {
+		idx := bytes.IndexByte(w.buf, '\n')
+		if idx < 0 {
+			break
 		}
+		w.emitLineLocked(string(w.buf[:idx]))
+		rest := len(w.buf) - idx - 1
+		if rest == 0 {
+			w.buf = w.buf[:0]
+			if cap(w.buf) > 64*1024 {
+				w.buf = nil
+			}
+			break
+		}
+		copy(w.buf, w.buf[idx+1:])
+		w.buf = w.buf[:rest]
 	}
 	return len(p), nil
+}
+
+// Flush emits any trailing unterminated line buffered when the child exits.
+func (w *logWriter) Flush() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if len(w.buf) == 0 {
+		return
+	}
+	w.emitLineLocked(string(w.buf))
+	w.buf = nil
+}
+
+func (w *logWriter) emitLineLocked(line string) {
+	line = strings.Trim(line, "\r")
+	if strings.TrimSpace(line) == "" {
+		return
+	}
+	w.s.appendLog(line)
 }

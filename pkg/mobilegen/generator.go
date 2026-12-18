@@ -228,25 +228,34 @@ func GenerateProfileWithFetcherJSON(bundleJSON, settingsJSON string, fetcher Sou
 	cfg.NodesFile = filepath.Join(work, "sources", "nodes.txt")
 	out := filepath.Join(work, "runtime")
 	var sourceFinal string
-	if err := gen.Run(gen.Options{ProfileSRNodes: settings.HostGeneration.Nodes, SourceFinal: &sourceFinal, MobileProvider: true, RegionalPreflight: settings.RegionalDNS, ConfPath: cfg.ConfPath, NodesFile: cfg.NodesFile, Cfg: cfg, OutDir: out, Quiet: true, OmitLearningProbe: true, HTTPClient: sourceClient(fetcher), GeoIPCacheDir: geoIPCacheDirectory()}); err != nil {
-		return "", fmt.Errorf("generation failed: %s", sanitizeGenerationError(err))
-	}
-	raw, err := os.ReadFile(filepath.Join(out, "config.json"))
-	if err != nil {
-		return "", err
-	}
 	var root map[string]any
-	if err := json.Unmarshal(raw, &root); err != nil {
-		return "", err
+	if err := gen.Run(gen.Options{
+		ProfileSRNodes:    settings.HostGeneration.Nodes,
+		SourceFinal:       &sourceFinal,
+		MobileProvider:    true,
+		RegionalPreflight: settings.RegionalDNS,
+		ConfPath:          cfg.ConfPath,
+		NodesFile:         cfg.NodesFile,
+		Cfg:               cfg,
+		OutDir:            out,
+		Quiet:             true,
+		OmitLearningProbe: true,
+		HTTPClient:        sourceClient(fetcher),
+		GeoIPCacheDir:     geoIPCacheDirectory(),
+		GeneratedConfig:   &root,
+		SkipConfigWrite:   true,
+	}); err != nil {
+		return "", fmt.Errorf("generation failed: %s", sanitizeGenerationError(err))
 	}
 	// Refuse a direct-only placeholder: it must not be presented as a usable
 	// proxy configuration just because a source file parsed successfully.
 	leaf := false
-	for _, value := range root["outbounds"].([]any) {
-		outbound := value.(map[string]any)
+	outbounds, _ := toMapSlice(root["outbounds"])
+	for _, outbound := range outbounds {
 		kind, _ := outbound["type"].(string)
 		if kind != "selector" && kind != "urltest" && kind != "direct" && kind != "block" {
 			leaf = true
+			break
 		}
 	}
 	if !leaf {
@@ -256,11 +265,12 @@ func GenerateProfileWithFetcherJSON(bundleJSON, settingsJSON string, fetcher Sou
 	// profile still needs the named proxy/reject anchors, but they must match
 	// nothing. Empty binary sets are valid; an empty route rule would match
 	// everything, so remove those rules instead.
-	route := root["route"].(map[string]any)
-	sets, _ := route["rule_set"].([]any)
+	route, _ := root["route"].(map[string]any)
+	sets, _ := toMapSlice(route["rule_set"])
 	known := map[string]bool{}
-	for _, value := range sets {
-		known[value.(map[string]any)["tag"].(string)] = true
+	for _, set := range sets {
+		tag, _ := set["tag"].(string)
+		known[tag] = true
 	}
 	for _, name := range []string{"proxy", "reject"} {
 		if known["rs-"+name] {
@@ -282,19 +292,16 @@ func GenerateProfileWithFetcherJSON(bundleJSON, settingsJSON string, fetcher Sou
 		sets = append(sets, map[string]any{"type": "local", "tag": "rs-" + name, "format": "binary", "path": "rules/" + name + ".srs"})
 	}
 	route["rule_set"] = sets
-	var rules []any
-	for _, value := range route["rules"].([]any) {
-		rule := value.(map[string]any)
-		if rawNames, exists := rule["rule_set"]; exists {
-			names, _ := rawNames.([]any)
-			if len(names) == 0 {
-				continue
-			}
+	routeRules, _ := toMapSlice(route["rules"])
+	rules := make([]map[string]any, 0, len(routeRules))
+	for _, rule := range routeRules {
+		if rawNames, exists := rule["rule_set"]; exists && stringSliceEmpty(rawNames) {
+			continue
 		}
 		rules = append(rules, rule)
 	}
 	route["rules"] = rules
-	raw, err = json.Marshal(root)
+	raw, err := json.Marshal(root)
 	if err != nil {
 		return "", err
 	}
@@ -345,4 +352,36 @@ func sanitizeGenerationError(err error) string {
 		text = text[:1200]
 	}
 	return text
+}
+
+func toMapSlice(v any) ([]map[string]any, bool) {
+	switch s := v.(type) {
+	case nil:
+		return nil, true
+	case []map[string]any:
+		return s, true
+	case []any:
+		out := make([]map[string]any, len(s))
+		for i, item := range s {
+			m, ok := item.(map[string]any)
+			if !ok {
+				return nil, false
+			}
+			out[i] = m
+		}
+		return out, true
+	default:
+		return nil, false
+	}
+}
+
+func stringSliceEmpty(v any) bool {
+	switch s := v.(type) {
+	case []string:
+		return len(s) == 0
+	case []any:
+		return len(s) == 0
+	default:
+		return true
+	}
 }

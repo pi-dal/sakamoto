@@ -12,7 +12,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/pi-dal/sakamoto/internal/recovery"
 	"github.com/pi-dal/sakamoto/internal/watchcontrol"
 	"github.com/sagernet/sing-box/daemon"
 )
@@ -145,7 +144,7 @@ func (w *Watcher) handleRecovery(ctx context.Context, conn net.Conn) {
 		return
 	}
 	if scanner.Text() == "info" {
-		raw, _ := json.Marshal(map[string]any{"version": w.version, "protocol": 2, "pid": os.Getpid(), "maintenance": recovery.Held(filepath.Dir(w.cfgPath)), "api_connected": w.apiConnected.Load()})
+		raw, _ := json.Marshal(map[string]any{"version": w.version, "protocol": 2, "pid": os.Getpid(), "maintenance": w.refreshMaintenanceHeld(), "api_connected": w.apiConnected.Load()})
 		_, _ = fmt.Fprintln(conn, string(raw))
 		return
 	}
@@ -153,7 +152,7 @@ func (w *Watcher) handleRecovery(ctx context.Context, conn net.Conn) {
 		_, _ = fmt.Fprintln(conn, "unavailable")
 		return
 	}
-	if recovery.Held(filepath.Dir(w.cfgPath)) {
+	if w.refreshMaintenanceHeld() {
 		_, _ = fmt.Fprintln(conn, "maintenance")
 		return
 	}

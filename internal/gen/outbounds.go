@@ -71,7 +71,7 @@ func automaticMembers(group string, tags, excluded []string) ([]string, error) {
 
 // buildOutbounds merges manual nodes before subscriptions, classifies automatic groups,
 // and keeps the configured chain exit separate from selectable entry nodes.
-func buildOutbounds(o Options, cfg *config.Config, hc *http.Client) ([]map[string]any, []map[string]any, string, []string, error) {
+func buildOutbounds(o Options, cfg *config.Config, hc *http.Client, rep *reporter) ([]map[string]any, []map[string]any, string, []string, error) {
 	if err := cfg.ValidateAutomaticGroups(); err != nil {
 		return nil, nil, "", nil, err
 	}
@@ -94,13 +94,13 @@ func buildOutbounds(o Options, cfg *config.Config, hc *http.Client) ([]map[strin
 		}
 		nodes = append(nodes, imported...)
 	}
-	manualNodes, readErr := parseShareLinks(o.NodesFile)
+	manualNodes, readErr := parseShareLinks(o.NodesFile, rep)
 	if readErr != nil {
 		return nil, nil, "", nil, readErr
 	}
 	nodes = append(nodes, manualNodes...)
 	if len(cfg.Subscriptions) == 1 {
-		imported, err := fetchSub(cfg.Subscriptions[0], hc)
+		imported, err := fetchSub(cfg.Subscriptions[0], hc, rep)
 		if err != nil {
 			return nil, nil, "", nil, err
 		}
@@ -119,7 +119,7 @@ func buildOutbounds(o Options, cfg *config.Config, hc *http.Client) ([]map[strin
 			go func(idx int, src config.SubSource) {
 				defer wg.Done()
 				defer func() { <-sem }()
-				imported, err := fetchSub(src, hc)
+				imported, err := fetchSub(src, hc, rep)
 				results[idx] = subResult{nodes: imported, err: err}
 			}(i, s)
 		}
@@ -146,7 +146,7 @@ func buildOutbounds(o Options, cfg *config.Config, hc *http.Client) ([]map[strin
 	for _, n := range nodes {
 		tags = append(tags, n["tag"].(string))
 	}
-	reportf("  nodes: %v\n", tags)
+	rep.printf("  nodes: %v\n", tags)
 
 	// Apply the global uTLS fingerprint override to every eligible node.
 	if cfg.UTLSFingerprint != "" {

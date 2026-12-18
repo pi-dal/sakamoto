@@ -11,13 +11,12 @@ import (
 
 	"github.com/pi-dal/sakamoto/internal/config"
 	"github.com/pi-dal/sakamoto/internal/experiment"
-	"github.com/pi-dal/sakamoto/internal/recovery"
 )
 
 // prepareLearning never activates generated configuration. Local rule files
 // already loaded by the core can safely recover their committed contents.
 func (w *Watcher) prepareLearning() error {
-	if recovery.Held(filepath.Dir(w.cfgPath)) {
+	if w.refreshMaintenanceHeld() {
 		return nil
 	}
 	cfg, err := config.Load(w.cfgPath)
@@ -53,7 +52,7 @@ func (w *Watcher) learnCandidate(ctx context.Context, candidate experiment.Candi
 		w.emit("info", "auto %s: %s; %s", candidate.Domain, result.State, result.Detail)
 	}()
 	cfg, err := config.Load(w.cfgPath)
-	if err != nil || !candidateEnabled(cfg, candidate) || ctx.Err() != nil || recovery.Held(dir) {
+	if err != nil || !candidateEnabled(cfg, candidate) || ctx.Err() != nil || w.refreshMaintenanceHeld() {
 		result.Detail = "learning is disabled, unavailable or canceled"
 		return
 	}
@@ -161,7 +160,7 @@ func (w *Watcher) learnCandidate(ctx context.Context, candidate experiment.Candi
 	}
 	// Reload settings immediately before any writes or reconnects.
 	latest, err := config.Load(w.cfgPath)
-	if err != nil || !candidateEnabled(latest, candidate) || recovery.Held(dir) {
+	if err != nil || !candidateEnabled(latest, candidate) || w.refreshMaintenanceHeld() {
 		result.Detail = "learning was disabled during verification"
 		return
 	}
@@ -193,7 +192,7 @@ func (w *Watcher) learnCandidate(ctx context.Context, candidate experiment.Candi
 	current, readErr := os.ReadFile(filepath.Join(dir, "config.json"))
 	afterEpoch, epochErr := w.learningCoreEpoch(ctx)
 	latest, loadErr := config.Load(w.cfgPath)
-	if verified && !recovery.Held(dir) && probeCtx.Err() == nil && readErr == nil && bytes.Equal(current, raw) && epochErr == nil && afterEpoch.Equal(epoch) && loadErr == nil && candidateEnabled(latest, candidate) {
+	if verified && !w.refreshMaintenanceHeld() && probeCtx.Err() == nil && readErr == nil && bytes.Equal(current, raw) && epochErr == nil && afterEpoch.Equal(epoch) && loadErr == nil && candidateEnabled(latest, candidate) {
 		if err = experiment.CommitLiveRules(dir, next); err == nil {
 			result.State = "verified"
 			result.Detail = "direct checks failed; target verified after live rule update; core and existing connections retained"

@@ -42,35 +42,101 @@ type Options struct {
 	HTTPClient        *http.Client                                        // optional platform-specific fetching policy
 	GeoIPCacheDir     string                                              // optional persistent GeoIP cache (mobile; OutDir is temporary)
 	LookupProxyIPs    func(context.Context, string) ([]netip.Addr, error) // injectable bounded DNS lookup
+	GeneratedConfig   *map[string]any                                     // optional output: final in-memory config map before JSON encoding
+	SkipConfigWrite   bool                                                // skip final JSON marshal and config.json disk write
 }
 
+// Run executes configuration generation, sending diagnostics to stdout unless
+// o.Quiet is true.
 func Run(o Options) error {
-	reportMu.Lock()
-	defer reportMu.Unlock()
+	w := io.Writer(os.Stdout)
 	if o.Quiet {
-		reportOutput = io.Discard
-	} else {
-		reportOutput = os.Stdout
+		w = io.Discard
 	}
-	defer func() { reportOutput = os.Stdout }()
+	return RunWithReport(o, w)
+}
+
+// RunWithReport executes configuration generation while writing progress and
+// migration diagnostics to report without global locking across concurrent runs.
+func RunWithReport(o Options, report io.Writer) error {
+	rep := newReporter(report)
+	cfg, out, rulesDir, err := validateRunOptions(o)
+	if err != nil {
+		return err
+	}
+	hc, regional, err := prepareHTTPClient(o, cfg)
+	if err != nil {
+		return err
+	}
+	tsCh := startTailscaleDetect(cfg.TailscaleOptimize)
+
+	p, err := loadAndPrepareConf(o.ConfPath, cfg, out, hc, rep)
+	if err != nil {
+		return err
+	}
+	ts := waitTailscale(tsCh)
+	srsEntries, err := buildRules(p, rulesDir, o.GeoIPCacheDir, hc, ts, rep)
+	if err != nil {
+		return err
+	}
+	outbounds, nodes, exitTag, mainMembers, err := buildOutbounds(o, cfg, hc, rep)
+	if err != nil {
+		return err
+	}
+	if len(nodes) == 0 {
+		return fmt.Errorf("no supported proxy nodes; restore source files before regenerating")
+	}
+
+	buckets := classifyRuleSets(p)
+	dns, err := buildAndValidateDNS(p, cfg, nodes, outbounds, exitTag, ts, regional)
+	if err != nil {
+		return err
+	}
+	routeRules := buildRouteRules(p, cfg, buckets, exitTag)
+	inbounds, routeRules, err := buildInbounds(o, cfg, p, ts, routeRules)
+	if err != nil {
+		return err
+	}
+	finalTag, learned, routeRules, err := resolveFinalAndLearned(o, cfg, p, out, exitTag, routeRules)
+	if err != nil {
+		return err
+	}
+	apiListen, apiPort, err := parseAPIEndpoint(cfg.API.URL)
+	if err != nil {
+		return err
+	}
+	cfgMap := assembleConfig(cfg, apiListen, apiPort, dns, inbounds, outbounds, routeRules, finalTag, srsEntries)
+	cfgPath := filepath.Join(out, "config.json")
+	if err := finalizeConfigOutput(o, cfg, out, cfgPath, cfgMap, learned); err != nil {
+		return err
+	}
+	chain, err := writeTemplate(out, cfg, mainMembers, rep)
+	if err != nil {
+		return err
+	}
+	reportGeneration(p, cfgPath, finalTag, exitTag, chain, rep)
+	return nil
+}
+
+func validateRunOptions(o Options) (*config.Config, string, string, error) {
 	cfg := o.Cfg
 	if cfg == nil {
 		cfg = config.Default()
 	}
 	if err := config.ValidateAPISecret(cfg.API.Secret); err != nil {
-		return err
+		return nil, "", "", err
 	}
 	if err := cfg.ValidateAPIEndpoint(); err != nil {
-		return err
+		return nil, "", "", err
 	}
 	if err := cfg.ValidateExperiment(); err != nil {
-		return err
+		return nil, "", "", err
 	}
 	if err := cfg.ValidatePolicy(); err != nil {
-		return err
+		return nil, "", "", err
 	}
 	if err := cfg.ValidateDNSGuard(); err != nil {
-		return err
+		return nil, "", "", err
 	}
 	out := o.OutDir
 	if out == "" {
@@ -78,15 +144,18 @@ func Run(o Options) error {
 	}
 	rulesDir := filepath.Join(out, "rules")
 	if err := os.MkdirAll(rulesDir, 0700); err != nil {
-		return err
+		return nil, "", "", err
 	}
+	return cfg, out, rulesDir, nil
+}
 
+func prepareHTTPClient(o Options, cfg *config.Config) (*http.Client, regionaldns.Profile, error) {
 	ctx := o.Context
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return nil, regionaldns.Profile{}, err
 	}
 	hc := o.HTTPClient
 	if hc == nil {
@@ -103,94 +172,98 @@ func Run(o Options) error {
 		regional = *o.RegionalPreflight
 	}
 	client.Transport = contextTransport{ctx: ctx, base: transport, regional: regional}
-	hc = &client
+	return &client, regional, nil
+}
 
-	var tsCh chan tailscaleInfo
-	if cfg.TailscaleOptimize {
-		tsCh = make(chan tailscaleInfo, 1)
-		go func() { tsCh <- detectTailscale() }()
+func startTailscaleDetect(enabled bool) <-chan tailscaleInfo {
+	if !enabled {
+		return nil
 	}
+	ch := make(chan tailscaleInfo, 1)
+	go func() { ch <- detectTailscale() }()
+	return ch
+}
 
-	p, err := parseConf(o.ConfPath, hc)
+func waitTailscale(ch <-chan tailscaleInfo) tailscaleInfo {
+	if ch == nil {
+		return tailscaleInfo{}
+	}
+	return <-ch
+}
+
+func loadAndPrepareConf(confPath string, cfg *config.Config, out string, hc *http.Client, rep *reporter) (*parsedConf, error) {
+	p, err := parseConf(confPath, hc, rep)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if err := applyPolicyRules(p, cfg); err != nil {
-		return err
+		return nil, err
 	}
-	if isRemote(o.ConfPath) {
+	if isRemote(confPath) {
 		cache := filepath.Join(out, "imports")
 		if err := os.MkdirAll(cache, 0700); err != nil {
-			return err
+			return nil, err
 		}
 		if err := os.WriteFile(filepath.Join(cache, "macOS.conf"), []byte(p.rawRoot), 0600); err != nil {
-			return err
+			return nil, err
 		}
 	}
+	return p, nil
+}
 
-	ts := tailscaleInfo{}
-	if tsCh != nil {
-		ts = <-tsCh
-	}
-	srsEntries, err := buildRules(p, rulesDir, o.GeoIPCacheDir, hc, ts)
-	if err != nil {
-		return err
-	}
+type ruleSetBuckets struct {
+	directSets []string
+	geoProxy   []string
+	rejectSets []string
+}
 
-	outbounds, nodes, exitTag, mainMembers, err := buildOutbounds(o, cfg, hc)
-	if err != nil {
-		return err
-	}
-	if len(nodes) == 0 {
-		return fmt.Errorf("no supported proxy nodes; restore source files before regenerating")
-	}
-
-	// 6) Map [General] dns-server entries to UDP, HTTPS, or TLS resolvers.
-	var directSets, geoProxy []string
-	rejectSets := []string{"rs-reject"}
+func classifyRuleSets(p *parsedConf) ruleSetBuckets {
+	res := ruleSetBuckets{rejectSets: []string{"rs-reject"}}
 	if _, ok := p.bk["direct"]; ok {
-		directSets = append(directSets, "rs-direct")
+		res.directSets = append(res.directSets, "rs-direct")
 	}
 	for _, gp := range p.geoip {
 		tag := "geoip-" + strings.ToLower(gp[0])
 		switch gp[1] {
 		case "reject":
-			rejectSets = append(rejectSets, tag)
+			res.rejectSets = append(res.rejectSets, tag)
 		case "proxy":
-			geoProxy = append(geoProxy, tag)
+			res.geoProxy = append(res.geoProxy, tag)
 		case "direct":
-			directSets = append(directSets, tag)
+			res.directSets = append(res.directSets, tag)
 		}
 	}
+	return res
+}
+
+func buildAndValidateDNS(p *parsedConf, cfg *config.Config, nodes, outbounds []map[string]any, exitTag string, ts tailscaleInfo, regional regionaldns.Profile) (dnsAssembly, error) {
 	dns, err := buildDNS(p, cfg, nodes, exitTag, ts)
 	if err != nil {
-		return err
+		return dnsAssembly{}, err
 	}
 	if cfg.DNSGuard.Enabled {
 		for _, server := range dns.servers {
 			if server["type"] == "udp" && server["detour"] != nil {
-				return fmt.Errorf("protected DNS requires HTTPS or TLS for proxied resolvers")
+				return dnsAssembly{}, fmt.Errorf("protected DNS requires HTTPS or TLS for proxied resolvers")
 			}
 		}
 	}
 	if regional.Domains != "" {
 		if err := regional.ValidateResolverServers(dns.servers); err != nil {
-			return err
+			return dnsAssembly{}, err
 		}
-		raw, err := json.Marshal(outbounds)
-		if err != nil {
-			return err
-		}
-		if err = regional.ValidateOutbounds(raw); err != nil {
-			return err
+		if err := regional.ValidateOutboundsMap(outbounds); err != nil {
+			return dnsAssembly{}, err
 		}
 	}
+	return dns, nil
+}
 
-	// 7) route + tun
+func buildRouteRules(p *parsedConf, cfg *config.Config, rs ruleSetBuckets, exitTag string) []map[string]any {
 	routeRules := []map[string]any{
 		{"action": "sniff"},
 		{"protocol": "dns", "action": "hijack-dns"}, // Globally hijack DNS traffic routed through sing-box.
-		{"rule_set": rejectSets, "action": "reject"},
+		{"rule_set": rs.rejectSets, "action": "reject"},
 		{"ip_is_private": true, "action": "route", "outbound": "direct"},
 		// Global and Direct take precedence over the ordinary split-routing
 		// buckets; private routes and reject/security rules above remain active.
@@ -198,11 +271,11 @@ func Run(o Options) error {
 		{"clash_mode": "Direct", "action": "route", "outbound": "direct"},
 	}
 	routeRules = append(routeRules, orderedRoutes(p.prefix, exitTag)...)
-	if len(geoProxy) > 0 {
-		routeRules = append(routeRules, map[string]any{"rule_set": geoProxy, "action": "route", "outbound": exitTag})
+	if len(rs.geoProxy) > 0 {
+		routeRules = append(routeRules, map[string]any{"rule_set": rs.geoProxy, "action": "route", "outbound": exitTag})
 	}
-	if len(directSets) > 0 {
-		routeRules = append(routeRules, map[string]any{"rule_set": directSets, "action": "route", "outbound": "direct"})
+	if len(rs.directSets) > 0 {
+		routeRules = append(routeRules, map[string]any{"rule_set": rs.directSets, "action": "route", "outbound": "direct"})
 	}
 	routeRules = append(routeRules, map[string]any{"rule_set": []string{"rs-proxy"}, "action": "route", "outbound": exitTag})
 	var udpProtections []map[string]any
@@ -217,6 +290,10 @@ func Run(o Options) error {
 	if len(udpProtections) > 0 {
 		routeRules = append(append(append([]map[string]any{}, routeRules[:2]...), udpProtections...), routeRules[2:]...)
 	}
+	return routeRules
+}
+
+func collectTUNBypass(p *parsedConf, ts tailscaleInfo) []string {
 	bypass := splitCSV(p.general["bypass-tun"])
 	bypass = append(bypass, splitCSV(p.general["tun-excluded-routes"])...)
 	// Outbound interface binding keeps the core's sockets off the TUN.
@@ -228,24 +305,25 @@ func Run(o Options) error {
 			}
 		}
 	}
-	{ // Deduplicate exclusions without changing order.
-		seen := map[string]bool{}
-		dd := bypass[:0]
-		for _, x := range bypass {
-			if !seen[x] {
-				seen[x] = true
-				dd = append(dd, x)
-			}
+	seen := map[string]bool{}
+	dedup := bypass[:0]
+	for _, x := range bypass {
+		if !seen[x] {
+			seen[x] = true
+			dedup = append(dedup, x)
 		}
-		bypass = dd
 	}
+	return dedup
+}
+
+func buildInbounds(o Options, cfg *config.Config, p *parsedConf, ts tailscaleInfo, routeRules []map[string]any) ([]map[string]any, []map[string]any, error) {
 	tun := map[string]any{
 		"type": "tun", "tag": "tun-in", "address": []string{"172.18.0.1/30", "fdfe:dcba:9876::1/126"},
 		// strict_route corresponds to Shadowrocket TunnelEnforceRoutesKey.
 		"auto_route": true, "strict_route": cfg.StrictRoute, "stack": cfg.TunStack,
 		"udp_timeout": "5m",
 	}
-	if len(bypass) > 0 {
+	if bypass := collectTUNBypass(p, ts); len(bypass) > 0 {
 		tun["route_exclude_address"] = bypass
 	}
 	if inc := splitCSV(p.general["tun-included-routes"]); len(inc) > 0 {
@@ -253,32 +331,43 @@ func Run(o Options) error {
 	}
 	inbounds := []map[string]any{tun}
 	if cfg.MixedInbound.Enabled && !o.MobileProvider { // SR ProxyServerType/Port + ProxyShareEnabled
-		mixed := map[string]any{"type": "mixed", "tag": "in-mixed", "listen": "127.0.0.1", "listen_port": cfg.MixedInbound.Port}
-		if cfg.MixedInbound.AllowLAN {
-			if config.ValidateAPISecret(cfg.MixedInbound.LANPassword) != nil || cfg.MixedInbound.LANPassword == cfg.API.Secret {
-				return fmt.Errorf("LAN proxy requires a separate random mixed_inbound.lan_password of at least 32 characters")
-			}
-			if cfg.SystemProxy.Enabled {
-				return fmt.Errorf("disable automatic system proxy before enabling authenticated LAN sharing")
-			}
-			mixed["listen"] = "0.0.0.0"
-			mixed["users"] = []map[string]string{{"username": "sakamoto", "password": cfg.MixedInbound.LANPassword}}
+		mixed, err := buildMixedInbound(cfg)
+		if err != nil {
+			return nil, nil, err
 		}
 		inbounds = append(inbounds, mixed)
 	}
-
 	if cfg.DNSGuard.Enabled && !o.MobileProvider {
 		inbounds = append(inbounds, map[string]any{"type": "direct", "tag": "protected-dns", "listen": "127.0.0.1", "listen_port": 53})
 		routeRules = append([]map[string]any{{"inbound": []string{"protected-dns"}, "action": "hijack-dns"}}, routeRules...)
 	}
+	return inbounds, routeRules, nil
+}
 
+func buildMixedInbound(cfg *config.Config) (map[string]any, error) {
+	mixed := map[string]any{"type": "mixed", "tag": "in-mixed", "listen": "127.0.0.1", "listen_port": cfg.MixedInbound.Port}
+	if !cfg.MixedInbound.AllowLAN {
+		return mixed, nil
+	}
+	if config.ValidateAPISecret(cfg.MixedInbound.LANPassword) != nil || cfg.MixedInbound.LANPassword == cfg.API.Secret {
+		return nil, fmt.Errorf("LAN proxy requires a separate random mixed_inbound.lan_password of at least 32 characters")
+	}
+	if cfg.SystemProxy.Enabled {
+		return nil, fmt.Errorf("disable automatic system proxy before enabling authenticated LAN sharing")
+	}
+	mixed["listen"] = "0.0.0.0"
+	mixed["users"] = []map[string]string{{"username": "sakamoto", "password": cfg.MixedInbound.LANPassword}}
+	return mixed, nil
+}
+
+func resolveFinalAndLearned(o Options, cfg *config.Config, p *parsedConf, out, exitTag string, routeRules []map[string]any) (string, experiment.State, []map[string]any, error) {
 	finalTag := "direct"
 	switch strings.ToUpper(strings.TrimSpace(p.final)) {
 	case "", "DIRECT":
 	case "PROXY":
 		finalTag = exitTag
 	default:
-		return fmt.Errorf("unsupported FINAL action; choose DIRECT or PROXY before importing")
+		return "", experiment.State{}, nil, fmt.Errorf("unsupported FINAL action; choose DIRECT or PROXY before importing")
 	}
 	if o.SourceFinal != nil {
 		*o.SourceFinal = "DIRECT"
@@ -294,7 +383,7 @@ func Run(o Options) error {
 		var err error
 		learned, err = experiment.Load(out)
 		if err != nil {
-			return fmt.Errorf("load auto-proxy rules: %w", err)
+			return "", experiment.State{}, nil, fmt.Errorf("load auto-proxy rules: %w", err)
 		}
 		if len(learned.Domains) > 0 {
 			// Explicit DIRECT/REJECT stay authoritative: learn only the fallback case.
@@ -304,15 +393,23 @@ func Run(o Options) error {
 			routeRules[at] = map[string]any{"domain": learned.Domains, "action": "route", "outbound": exitTag}
 		}
 	}
-	endpoint, err := url.Parse(cfg.API.URL)
+	return finalTag, learned, routeRules, nil
+}
+
+func parseAPIEndpoint(rawURL string) (string, int, error) {
+	endpoint, err := url.Parse(rawURL)
 	if err != nil {
-		return err
+		return "", 0, err
 	}
 	apiPort, err := strconv.Atoi(endpoint.Port())
 	if err != nil || apiPort < 1 || apiPort > 65535 {
-		return fmt.Errorf("api.url must use a valid TCP port")
+		return "", 0, fmt.Errorf("api.url must use a valid TCP port")
 	}
-	config := map[string]any{
+	return endpoint.Hostname(), apiPort, nil
+}
+
+func assembleConfig(cfg *config.Config, apiListen string, apiPort int, dns dnsAssembly, inbounds, outbounds, routeRules []map[string]any, finalTag string, srsEntries []map[string]any) map[string]any {
+	return map[string]any{
 		"log":          map[string]any{"level": cfg.LogLevel, "timestamp": true},
 		"experimental": map[string]any{"cache_file": map[string]any{"enabled": true, "path": "sakamoto-mode.db"}},
 		"dns": map[string]any{
@@ -328,44 +425,40 @@ func Run(o Options) error {
 			"default_domain_resolver": map[string]any{"server": dns.ordinaryResolver, "strategy": "ipv4_only"},
 		},
 		"services": []map[string]any{{
-			"type": "api", "listen": endpoint.Hostname(), "listen_port": apiPort,
+			"type": "api", "listen": apiListen, "listen_port": apiPort,
 			"secret": cfg.API.Secret, "dashboard": map[string]any{"enabled": false},
 		}},
 	}
-	b, err := json.MarshalIndent(config, "", "  ")
-	if err != nil {
-		return fmt.Errorf("encode sing-box config: %w", err)
-	}
+}
+
+func finalizeConfigOutput(o Options, cfg *config.Config, out, cfgPath string, cfgMap map[string]any, learned experiment.State) error {
 	if !o.OmitLearningProbe && (cfg.Experiment.Mode == "auto" || cfg.Experiment.CFRegionBlock) {
-		b, err = experiment.PrepareProbe(b)
-		if err != nil {
+		if err := experiment.PrepareProbeMap(cfgMap); err != nil {
 			return fmt.Errorf("prepare learning verification: %w", err)
 		}
-		b, err = experiment.PrepareLiveRules(b, out, learned.Domains)
-		if err != nil {
+		if err := experiment.PrepareLiveRulesMap(cfgMap, out, learned.Domains); err != nil {
 			return fmt.Errorf("prepare live learning: %w", err)
 		}
-		if err = experiment.WriteLiveRules(out, learned.Domains); err != nil {
+		if err := experiment.WriteLiveRules(out, learned.Domains); err != nil {
 			return err
 		}
 	}
 	if !o.MobileProvider {
-		b, err = regionaldns.Apply(b, cfg.RegionalDNS, cfg.DNSGuard.LocalDomains)
-		if err != nil {
+		if err := regionaldns.ApplyMap(cfgMap, cfg.RegionalDNS, cfg.DNSGuard.LocalDomains); err != nil {
 			return err
 		}
 	}
-	cfgPath := filepath.Join(out, "config.json")
-	if err := os.WriteFile(cfgPath, b, 0o600); err != nil {
-		return err
+	if o.GeneratedConfig != nil {
+		*o.GeneratedConfig = cfgMap
 	}
-
-	chain, err := writeTemplate(out, cfg, mainMembers)
+	if o.SkipConfigWrite {
+		return nil
+	}
+	b, err := json.MarshalIndent(cfgMap, "", "  ")
 	if err != nil {
-		return err
+		return fmt.Errorf("encode sing-box config: %w", err)
 	}
-	reportGeneration(p, cfgPath, finalTag, exitTag, chain)
-	return nil
+	return os.WriteFile(cfgPath, b, 0o600)
 }
 
 // detectTailscale checks local installation, runtime state, and MagicDNS suffix.

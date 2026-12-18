@@ -2,16 +2,42 @@ package gen
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/pi-dal/sakamoto/internal/config"
 	"gopkg.in/yaml.v3"
 )
 
+// reporter routes generation diagnostics to a per-run writer without global
+// locking across concurrent runs, while remaining safe for parallel fetches
+// within a single run.
+type reporter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func newReporter(w io.Writer) *reporter {
+	if w == nil {
+		w = io.Discard
+	}
+	return &reporter{w: w}
+}
+
+func (r *reporter) printf(format string, args ...any) {
+	if r == nil || r.w == nil || r.w == io.Discard {
+		return
+	}
+	r.mu.Lock()
+	_, _ = fmt.Fprintf(r.w, format, args...)
+	r.mu.Unlock()
+}
+
 // writeTemplate leaves an existing user-managed sidecar untouched.
-func writeTemplate(out string, cfg *config.Config, mainMembers []string) ([]string, error) {
+func writeTemplate(out string, cfg *config.Config, mainMembers []string, rep *reporter) ([]string, error) {
 	var chain []string
 	for _, t := range []string{"RealityAuto", "OthersAuto"} {
 		for _, m := range mainMembers {
@@ -40,27 +66,27 @@ func writeTemplate(out string, cfg *config.Config, mainMembers []string) ([]stri
 		if err := os.WriteFile(sidecarPath, []byte(yamlText), 0600); err != nil {
 			return nil, fmt.Errorf("write template: %w", err)
 		}
-		reportf("→ %s (template)\n", sidecarPath)
+		rep.printf("→ %s (template)\n", sidecarPath)
 	}
 	return chain, nil
 }
 
 // reportGeneration lists unsupported source features without claiming parity.
-func reportGeneration(p *parsedConf, cfgPath, finalTag, exitTag string, chain []string) {
+func reportGeneration(p *parsedConf, cfgPath, finalTag, exitTag string, chain []string, rep *reporter) {
 	if len(p.rewrites) > 0 {
-		reportf("  ⚠ [URL Rewrite] %d entries omitted\n", len(p.rewrites))
+		rep.printf("  ⚠ [URL Rewrite] %d entries omitted\n", len(p.rewrites))
 	}
 	if len(p.mitm) > 0 {
-		reportf("  ⚠ [MITM] %d entries omitted\n", len(p.mitm))
+		rep.printf("  ⚠ [MITM] %d entries omitted\n", len(p.mitm))
 	}
 	if len(p.proxies) > 0 {
-		reportf("  · [Proxy] %d entries omitted (nodes come from nodes.txt/subscriptions)\n", len(p.proxies))
+		rep.printf("  · [Proxy] %d entries omitted (nodes come from nodes.txt/subscriptions)\n", len(p.proxies))
 	}
 	if len(p.pgroups) > 0 {
-		reportf("  · [Proxy Group] %d entries replaced by RealityAuto/OthersAuto/ManualPick/MainProxy\n", len(p.pgroups))
+		rep.printf("  · [Proxy Group] %d entries replaced by RealityAuto/OthersAuto/ManualPick/MainProxy\n", len(p.pgroups))
 	}
 	if len(p.scripts) > 0 {
-		reportf("  ⚠ [Script]/[Host] %d entries omitted (no compatible script/host rewrite engine)\n", len(p.scripts))
+		rep.printf("  ⚠ [Script]/[Host] %d entries omitted (no compatible script/host rewrite engine)\n", len(p.scripts))
 	}
 	// Report every unmapped [General] option for auditability.
 	handled := map[string]bool{"ipv6": true, "prefer-ipv6": true, "bypass-system": true,
@@ -72,9 +98,9 @@ func reportGeneration(p *parsedConf, cfgPath, finalTag, exitTag string, chain []
 		"always-real-ip": true}
 	for k := range p.general {
 		if !handled[k] {
-			reportf("  ? [General] unmapped option omitted\n")
+			rep.printf("  ? [General] unmapped option omitted\n")
 		}
 	}
-	reportf("→ %s  final route=%s, chain exit=%s (detour to MainProxy)\n", cfgPath, finalTag, exitTag)
-	reportf("   fallback chain: %v\n", chain)
+	rep.printf("→ %s  final route=%s, chain exit=%s (detour to MainProxy)\n", cfgPath, finalTag, exitTag)
+	rep.printf("   fallback chain: %v\n", chain)
 }

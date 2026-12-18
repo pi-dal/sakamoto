@@ -49,6 +49,22 @@ type probeConfig struct {
 }
 
 func (pc *probeConfig) urlFor(raw []byte, tag, cachedOutbound string) (*url.URL, error) {
+	expected := "direct"
+	if tag == proxyProbeTag {
+		if cachedOutbound != "" {
+			expected = cachedOutbound
+		} else {
+			var err error
+			expected, err = ProxyOutbound(raw)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	return pc.urlForExpected(tag, expected)
+}
+
+func (pc *probeConfig) urlForExpected(tag, expected string) (*url.URL, error) {
 	for _, in := range pc.Inbounds {
 		if in.Tag != tag {
 			continue
@@ -59,18 +75,6 @@ func (pc *probeConfig) urlFor(raw []byte, tag, cachedOutbound string) (*url.URL,
 		endpoint := &url.URL{Scheme: "socks5h", Host: net.JoinHostPort(in.Listen, strconv.Itoa(in.Port)), User: url.UserPassword(probeUser, in.Users[0].Password)}
 		if tag == routeProbeTag {
 			return endpoint, nil
-		}
-		expected := "direct"
-		if tag == proxyProbeTag {
-			if cachedOutbound != "" {
-				expected = cachedOutbound
-			} else {
-				var err error
-				expected, err = ProxyOutbound(raw)
-				if err != nil {
-					return nil, err
-				}
-			}
 		}
 		for i, r := range pc.Route.Rules {
 			if len(r.Inbound) == 1 && r.Inbound[0] == tag && r.Action == "route" && r.Outbound == expected {
@@ -90,75 +94,214 @@ func (pc *probeConfig) urlFor(raw []byte, tag, cachedOutbound string) (*url.URL,
 	return nil, fmt.Errorf("private learning listener %s is unavailable; regenerate the core configuration", tag)
 }
 
+func parseProbeConfigMap(data map[string]any) (probeConfig, bool) {
+	var pc probeConfig
+	inbounds, ok := toAnySlice(data["inbounds"])
+	if !ok {
+		return pc, false
+	}
+	for _, item := range inbounds {
+		m, ok := item.(map[string]any)
+		if !ok {
+			if item != nil {
+				return pc, false
+			}
+			continue
+		}
+		typ, _ := m["type"].(string)
+		tag, _ := m["tag"].(string)
+		listen, _ := m["listen"].(string)
+		port := 0
+		if rawPort, exists := m["listen_port"]; exists && rawPort != nil {
+			var valid bool
+			port, valid = intFromAny(rawPort)
+			if !valid {
+				return pc, false
+			}
+		}
+		users, ok := parseProbeUsers(m["users"])
+		if !ok {
+			return pc, false
+		}
+		pc.Inbounds = append(pc.Inbounds, struct {
+			Type, Tag, Listen string
+			Port              int `json:"listen_port"`
+			Users             []struct{ Username, Password string }
+		}{Type: typ, Tag: tag, Listen: listen, Port: port, Users: users})
+	}
+	route, _ := data["route"].(map[string]any)
+	rules, ok := toAnySlice(route["rules"])
+	if !ok {
+		return pc, false
+	}
+	for _, item := range rules {
+		m, ok := item.(map[string]any)
+		if !ok {
+			if item != nil {
+				return pc, false
+			}
+			continue
+		}
+		var inbound []string
+		if rawIn, exists := m["inbound"]; exists && rawIn != nil {
+			inbound, ok = toStringSlice(rawIn)
+			if !ok {
+				return pc, false
+			}
+		}
+		mode, _ := m["clash_mode"].(string)
+		action, _ := m["action"].(string)
+		outbound, _ := m["outbound"].(string)
+		pc.Route.Rules = append(pc.Route.Rules, struct {
+			Inbound          []string
+			Mode             string `json:"clash_mode"`
+			Action, Outbound string
+		}{Inbound: inbound, Mode: mode, Action: action, Outbound: outbound})
+	}
+	return pc, true
+}
+
+func parseProbeUsers(v any) ([]struct{ Username, Password string }, bool) {
+	if v == nil {
+		return nil, true
+	}
+	var out []struct{ Username, Password string }
+	switch s := v.(type) {
+	case []map[string]string:
+		for _, u := range s {
+			out = append(out, struct{ Username, Password string }{u["username"], u["password"]})
+		}
+		return out, true
+	case []map[string]any:
+		for _, u := range s {
+			user, _ := u["username"].(string)
+			pass, _ := u["password"].(string)
+			out = append(out, struct{ Username, Password string }{user, pass})
+		}
+		return out, true
+	case []any:
+		for _, item := range s {
+			u, ok := item.(map[string]any)
+			if !ok {
+				if item == nil {
+					out = append(out, struct{ Username, Password string }{})
+					continue
+				}
+				return nil, false
+			}
+			user, _ := u["username"].(string)
+			pass, _ := u["password"].(string)
+			out = append(out, struct{ Username, Password string }{user, pass})
+		}
+		return out, true
+	default:
+		return nil, false
+	}
+}
+
 // PrepareProbe adds private authenticated ingress for comparing the exact
 // configured exits without changing routes for ordinary application traffic.
 // Existing valid listeners are reused across generation and restarts.
 func PrepareProbe(raw []byte) ([]byte, error) {
-	var data map[string]any
-	if err := json.Unmarshal(raw, &data); err != nil {
-		return nil, err
-	}
-	route, ok := data["route"].(map[string]any)
-	if !ok {
-		return nil, fmt.Errorf("missing route")
-	}
-	outbound, err := ProxyOutbound(raw)
+	data, err := decodeJSONMap(raw)
 	if err != nil {
 		return nil, err
 	}
-	var pc probeConfig
-	pcValid := json.Unmarshal(raw, &pc) == nil
-	inbounds, _ := data["inbounds"].([]any)
-	rules, _ := route["rules"].([]any)
+	if err := PrepareProbeMap(data); err != nil {
+		return nil, err
+	}
+	return json.MarshalIndent(data, "", "  ")
+}
+
+// PrepareProbeMap mutates an in-memory sing-box configuration map to add the
+// private authenticated ingress listeners and rules for origin verification.
+func PrepareProbeMap(data map[string]any) error {
+	route, ok := data["route"].(map[string]any)
+	if !ok {
+		return fmt.Errorf("missing route")
+	}
+	outbound, err := ProxyOutboundMap(data)
+	if err != nil {
+		return err
+	}
+	pc, pcValid := parseProbeConfigMap(data)
+	inbounds, _ := toAnySlice(data["inbounds"])
+	rules, _ := toAnySlice(route["rules"])
 	for _, tag := range []string{directProbeTag, proxyProbeTag, routeProbeTag} {
+		expected := "direct"
+		if tag == proxyProbeTag {
+			expected = outbound
+		}
 		if pcValid {
-			if _, err := pc.urlFor(raw, tag, outbound); err == nil {
+			if _, err := pc.urlForExpected(tag, expected); err == nil {
 				continue
 			}
 		}
-		// Never silently take over an unrelated listener using a reserved tag.
-		for _, v := range inbounds {
-			if m, ok := v.(map[string]any); ok && m["tag"] == tag {
-				return nil, fmt.Errorf("invalid reserved listener %s", tag)
-			}
-		}
-		listener, e := net.Listen("tcp", "127.0.0.1:0")
-		if e != nil {
-			return nil, e
-		}
-		port := listener.Addr().(*net.TCPAddr).Port
-		if e = listener.Close(); e != nil {
-			return nil, e
-		}
-		secret := make([]byte, 32)
-		if _, e = rand.Read(secret); e != nil {
-			return nil, e
-		}
-		inbounds = append(inbounds, map[string]any{"type": "mixed", "tag": tag, "listen": "127.0.0.1", "listen_port": port, "users": []any{map[string]any{"username": probeUser, "password": hex.EncodeToString(secret)}}})
-		exit := "direct"
-		if tag == proxyProbeTag {
-			exit = outbound
-		}
-		if tag != routeProbeTag {
-			at := 0
-			if len(rules) > 0 {
-				first, _ := rules[0].(map[string]any)
-				if first["action"] == "hijack-dns" {
-					at = 1
-				}
-			}
-			allow := map[string]any{"inbound": []string{tag}, "action": "route", "outbound": exit}
-			insert := []any{allow}
-			if tag == directProbeTag {
-				allow["clash_mode"] = "Rule"
-				insert = append(insert, map[string]any{"inbound": []string{tag}, "action": "reject"})
-			}
-			rules = append(rules[:at:at], append(insert, rules[at:]...)...)
+		inbounds, rules, err = addProbeListener(inbounds, rules, tag, expected)
+		if err != nil {
+			return err
 		}
 	}
 	data["inbounds"] = inbounds
 	route["rules"] = rules
-	return json.MarshalIndent(data, "", "  ")
+	return nil
+}
+
+func addProbeListener(inbounds, rules []any, tag, expected string) ([]any, []any, error) {
+	// Never silently take over an unrelated listener using a reserved tag.
+	for _, v := range inbounds {
+		if m, ok := v.(map[string]any); ok && m["tag"] == tag {
+			return nil, nil, fmt.Errorf("invalid reserved listener %s", tag)
+		}
+	}
+	port, secret, err := allocateProbeCredentials()
+	if err != nil {
+		return nil, nil, err
+	}
+	inbounds = append(inbounds, map[string]any{
+		"type":        "mixed",
+		"tag":         tag,
+		"listen":      "127.0.0.1",
+		"listen_port": port,
+		"users":       []any{map[string]any{"username": probeUser, "password": secret}},
+	})
+	if tag != routeProbeTag {
+		rules = insertProbeRouteRules(rules, tag, expected)
+	}
+	return inbounds, rules, nil
+}
+
+func allocateProbeCredentials() (int, string, error) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, "", err
+	}
+	port := listener.Addr().(*net.TCPAddr).Port
+	if err := listener.Close(); err != nil {
+		return 0, "", err
+	}
+	secret := make([]byte, 32)
+	if _, err := rand.Read(secret); err != nil {
+		return 0, "", err
+	}
+	return port, hex.EncodeToString(secret), nil
+}
+
+func insertProbeRouteRules(rules []any, tag, expected string) []any {
+	at := 0
+	if len(rules) > 0 {
+		first, _ := rules[0].(map[string]any)
+		if first["action"] == "hijack-dns" {
+			at = 1
+		}
+	}
+	allow := map[string]any{"inbound": []string{tag}, "action": "route", "outbound": expected}
+	insert := []any{allow}
+	if tag == directProbeTag {
+		allow["clash_mode"] = "Rule"
+		insert = append(insert, map[string]any{"inbound": []string{tag}, "action": "reject"})
+	}
+	return append(rules[:at:at], append(insert, rules[at:]...)...)
 }
 
 // ProbeReady requires both private listeners and their matching routes.

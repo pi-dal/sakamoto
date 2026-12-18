@@ -22,6 +22,25 @@ func RelayFingerprint(raw []byte, tag string) (string, error) {
 	return fingerprintOutbound(core.Outbounds, tag)
 }
 
+func hashCanonicalOutbound(node map[string]any) (string, error) {
+	rawNode, err := json.Marshal(node)
+	if err != nil {
+		return "", err
+	}
+	var normalized map[string]any
+	dec := json.NewDecoder(bytes.NewReader(rawNode))
+	dec.UseNumber()
+	if err := dec.Decode(&normalized); err != nil {
+		return "", errors.New("invalid relay configuration")
+	}
+	canonical, err := json.Marshal(normalized)
+	if err != nil {
+		return "", err
+	}
+	digest := sha256.Sum256(canonical)
+	return hex.EncodeToString(digest[:]), nil
+}
+
 func fingerprintOutbound(raw []byte, tag string) (string, error) {
 	var outbounds []json.RawMessage
 	if json.Unmarshal(raw, &outbounds) != nil {
@@ -41,17 +60,88 @@ func fingerprintOutbound(raw []byte, tag string) (string, error) {
 		if pin != "" {
 			return "", errors.New("ambiguous relay node")
 		}
-		canonical, err := json.Marshal(node)
+		var err error
+		pin, err = hashCanonicalOutbound(node)
 		if err != nil {
 			return "", err
 		}
-		digest := sha256.Sum256(canonical)
-		pin = hex.EncodeToString(digest[:])
 	}
 	if pin == "" {
 		return "", errors.New("approved relay is missing from the saved core configuration")
 	}
 	return pin, nil
+}
+
+func prepareScopeDomainDialsMap(root map[string]any) (route map[string]any, rules []any, at int, err error) {
+	route, ok := root["route"].(map[string]any)
+	if !ok || route == nil {
+		return nil, nil, 0, errors.New("regional DNS requires a route configuration")
+	}
+	rules, ok = anySliceFromMapOrAny(route["rules"])
+	if !ok {
+		return nil, nil, 0, errors.New("invalid route rules")
+	}
+	for at < len(rules) {
+		r, _ := rules[at].(map[string]any)
+		if r["action"] != "hijack-dns" {
+			break
+		}
+		at++
+	}
+	for _, item := range rules {
+		if err := validateRouteRuleForRegionalDNS(item); err != nil {
+			return nil, nil, 0, err
+		}
+	}
+	return route, rules, at, nil
+}
+
+func anySliceFromMapOrAny(v any) ([]any, bool) {
+	switch s := v.(type) {
+	case nil:
+		return nil, true
+	case []any:
+		return s, true
+	case []map[string]any:
+		out := make([]any, len(s))
+		for i, item := range s {
+			out[i] = item
+		}
+		return out, true
+	default:
+		return nil, false
+	}
+}
+
+func validateRouteRuleForRegionalDNS(item any) error {
+	if item == nil {
+		return nil
+	}
+	r, ok := item.(map[string]any)
+	if !ok {
+		return errors.New("invalid route rules")
+	}
+	action, ok := optionalStringField(r, "action")
+	if !ok {
+		return errors.New("invalid route rules")
+	}
+	override, ok := optionalStringField(r, "override_address")
+	if !ok {
+		return errors.New("invalid route rules")
+	}
+	if action == "resolve" || override != "" {
+		return errors.New("regional DNS conflicts with custom route resolution")
+	}
+	return nil
+}
+
+func optionalStringField(m map[string]any, key string) (string, bool) {
+	v, exists := m[key]
+	if !exists || v == nil {
+		return "", true
+	}
+	s, ok := v.(string)
+	return s, ok
 }
 
 // The direct outbound's default_domain_resolver bypasses DNS rules. Resolve

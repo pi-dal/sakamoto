@@ -43,9 +43,41 @@ type Watcher struct {
 	lastLearning     time.Time
 	learningCooldown map[string]time.Time
 	learningBusy     atomic.Bool
-	learningWorkers  sync.WaitGroup
-	version          string
-	apiConnected     atomic.Bool
+	learningWorkers     sync.WaitGroup
+	version             string
+	apiConnected        atomic.Bool
+	maintenanceHeld     atomic.Bool
+	heldFn              func(string) bool
+	loadConfigFn        func(string) (*config.Config, error)
+	maintenanceInterval time.Duration
+}
+
+type configCache struct {
+	valid   bool
+	modTime time.Time
+	size    int64
+	cfg     *config.Config
+}
+
+func (c *configCache) load(path string, loadFn func(string) (*config.Config, error)) (*config.Config, error) {
+	st, statErr := os.Stat(path)
+	if statErr == nil && c.valid && st.ModTime().Equal(c.modTime) && st.Size() == c.size {
+		return c.cfg, nil
+	}
+	if loadFn == nil {
+		loadFn = config.Load
+	}
+	cfg, err := loadFn(path)
+	if err == nil && statErr == nil {
+		c.valid = true
+		c.modTime = st.ModTime()
+		c.size = st.Size()
+		c.cfg = cfg
+	} else {
+		c.valid = false
+		c.cfg = nil
+	}
+	return cfg, err
 }
 
 func New(cfg *config.Config, dialFn func(ctx context.Context) (*sbclient.Client, error)) *Watcher {
@@ -92,7 +124,7 @@ func (w *Watcher) Run(ctx context.Context) error {
 	go w.proxyLoop(ctx)
 	backoff := time.Second
 	for {
-		if recovery.Held(filepath.Dir(w.cfgPath)) {
+		if w.refreshMaintenanceHeld() {
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
@@ -126,15 +158,13 @@ func (w *Watcher) proxyLoop(ctx context.Context) {
 	defer ticker.Stop()
 	var lastSync time.Time
 	var lastS3Sync time.Time
-	var cachedCfg *config.Config
-	var cachedMod time.Time
-	var cachedSize int64
+	var cfgCache configCache
 	var lastProxySync time.Time
 	var lastConnected bool
 	var lastProxyKey string
 	var hadProxyCheck bool
 	for {
-		if recovery.Held(filepath.Dir(w.cfgPath)) {
+		if w.refreshMaintenanceHeld() {
 			select {
 			case <-ctx.Done():
 				return
@@ -142,18 +172,7 @@ func (w *Watcher) proxyLoop(ctx context.Context) {
 				continue
 			}
 		}
-		var cfg *config.Config
-		var err error
-		if st, statErr := os.Stat(w.cfgPath); statErr == nil && cachedCfg != nil && st.ModTime().Equal(cachedMod) && st.Size() == cachedSize {
-			cfg = cachedCfg
-		} else {
-			cfg, err = config.Load(w.cfgPath)
-			if err == nil && statErr == nil {
-				cachedCfg = cfg
-				cachedMod = st.ModTime()
-				cachedSize = st.Size()
-			}
-		}
+		cfg, err := cfgCache.load(w.cfgPath, w.loadConfigFn)
 		if err == nil {
 			if cfg.S3.Enabled && time.Since(lastS3Sync) >= time.Minute {
 				lastS3Sync = time.Now()
@@ -219,8 +238,14 @@ func (w *Watcher) runOnce(ctx context.Context) error {
 	defer w.apiConnected.Store(false)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	maintenance := time.NewTicker(10 * time.Second)
+	maintenanceInterval := w.maintenanceInterval
+	if maintenanceInterval <= 0 {
+		maintenanceInterval = 10 * time.Second
+	}
+	maintenance := time.NewTicker(maintenanceInterval)
 	defer maintenance.Stop()
+	var cfgCache configCache
+	w.refreshMaintenanceHeld()
 	w.lastSnap = nil // Never evaluate a stale snapshot from a prior API connection.
 	w.emit("info", "connected to sing-box API")
 
@@ -284,7 +309,6 @@ func (w *Watcher) runOnce(ctx context.Context) error {
 			return
 		}
 		testInFlight = true
-		cfgDir := filepath.Dir(w.cfgPath)
 		go func(tags []string) {
 			// Whole-second native history requires crossing a timestamp boundary
 			// before dispatch, so a previous quick result is not current-round data.
@@ -301,7 +325,7 @@ func (w *Watcher) runOnce(ctx context.Context) error {
 				roundAccepted: true,
 				testedTags:    tags,
 			}
-			if recovery.Held(cfgDir) {
+			if w.refreshMaintenanceHeld() {
 				res.roundAccepted = false
 				select {
 				case testDoneCh <- res:
@@ -323,7 +347,7 @@ func (w *Watcher) runOnce(ctx context.Context) error {
 				go func(tag string) {
 					defer wg.Done()
 					defer func() { <-sem }()
-					if recovery.Held(cfgDir) {
+					if w.refreshMaintenanceHeld() {
 						failed.Store(true)
 						return
 					}
@@ -351,7 +375,7 @@ func (w *Watcher) runOnce(ctx context.Context) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-maintenance.C:
-			if recovery.Held(filepath.Dir(w.cfgPath)) {
+			if w.refreshMaintenanceHeld() {
 				return fmt.Errorf("maintenance hold")
 			}
 		case err := <-errCh:
@@ -412,7 +436,7 @@ func (w *Watcher) runOnce(ctx context.Context) error {
 				req.reply <- "busy"
 				continue
 			}
-			latest, err := config.Load(w.cfgPath)
+			latest, err := cfgCache.load(w.cfgPath, w.loadConfigFn)
 			if err != nil {
 				req.reply <- "unavailable"
 				continue
@@ -431,7 +455,7 @@ func (w *Watcher) runOnce(ctx context.Context) error {
 			testInFlight = false
 			started = res.started
 			roundAccepted = res.roundAccepted
-			if recovery.Held(filepath.Dir(w.cfgPath)) {
+			if w.refreshMaintenanceHeld() {
 				continue
 			}
 			minimumSettle := sbclient.URLTestGroupWait(w.lastSnap.GetGroup(), res.testedTags)
@@ -445,7 +469,7 @@ func (w *Watcher) runOnce(ctx context.Context) error {
 			if settleCh != nil || testInFlight || w.lastSnap == nil || w.learningBusy.Load() {
 				continue
 			}
-			if latest, err := config.Load(w.cfgPath); err == nil {
+			if latest, err := cfgCache.load(w.cfgPath, w.loadConfigFn); err == nil {
 				if experimentEnabled(latest) && autoCancel == nil {
 					startAuto()
 				}
@@ -480,7 +504,7 @@ func (w *Watcher) runOnce(ctx context.Context) error {
 
 // evaluate uses fresh group snapshots rather than stale cached delays.
 func (w *Watcher) evaluate(ctx context.Context, c *sbclient.Client, started int64) {
-	if recovery.Held(filepath.Dir(w.cfgPath)) {
+	if w.refreshMaintenanceHeld() {
 		return
 	}
 	snap := w.lastSnap
@@ -544,10 +568,20 @@ func (w *Watcher) evaluate(ctx context.Context, c *sbclient.Client, started int6
 	}
 }
 
+func (w *Watcher) refreshMaintenanceHeld() bool {
+	fn := w.heldFn
+	if fn == nil {
+		fn = recovery.Held
+	}
+	held := fn(filepath.Dir(w.cfgPath))
+	w.maintenanceHeld.Store(held)
+	return held
+}
+
 // proxyHealthy requires a recent successful URL test of the selected exit
 // group; during a general outage a direct timeout must not poison routing.
 func (w *Watcher) experimentEnabled() bool {
-	return !recovery.Held(filepath.Dir(w.cfgPath)) && experimentEnabled(w.cfg)
+	return !w.maintenanceHeld.Load() && experimentEnabled(w.cfg)
 }
 
 func experimentEnabled(cfg *config.Config) bool {

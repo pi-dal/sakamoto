@@ -2,12 +2,15 @@
 package regionaldns
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/netip"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -90,62 +93,116 @@ func (p Profile) Validate(private []string) error {
 
 // ValidateOutbounds checks every dial target and binds the selected relay to its approval.
 func (p Profile) ValidateOutbounds(outboundsJSON []byte) error {
-	var outbounds []struct {
-		Tag, Type, Server, Detour, URL string
-		TLS                            struct{ Enabled, Insecure bool }
-		Realm                          struct {
-			ServerURL   string          `json:"server_url"`
-			STUNServers json.RawMessage `json:"stun_servers"`
-		}
-	}
-	if json.Unmarshal(outboundsJSON, &outbounds) != nil {
+	var outbounds []map[string]any
+	dec := json.NewDecoder(bytes.NewReader(outboundsJSON))
+	dec.UseNumber()
+	if err := dec.Decode(&outbounds); err != nil {
 		return errors.New("missing outbounds")
 	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return errors.New("missing outbounds")
+	}
+	return p.ValidateOutboundsMap(outbounds)
+}
+
+// ValidateOutboundsMap checks every in-memory outbound dial target and binds the
+// selected relay to its approval without marshaling the full outbound list.
+func (p Profile) ValidateOutboundsMap(outbounds []map[string]any) error {
 	if err := p.ValidateLatencyURL(""); err != nil {
 		return err
 	}
+	var relayNode map[string]any
 	matched := 0
 	for _, o := range outbounds {
-		if err := p.ValidateProxyHost(o.Server); err != nil {
+		if err := p.validateOutboundEntry(o); err != nil {
 			return err
 		}
-		if o.Type == "hysteria2" && o.Realm.ServerURL != "" {
-			var servers []string
-			if len(o.Realm.STUNServers) > 0 && json.Unmarshal(o.Realm.STUNServers, &servers) != nil {
-				var single string
-				if err := json.Unmarshal(o.Realm.STUNServers, &single); err != nil {
-					return errors.New("invalid Realm STUN server list")
-				}
-				servers = []string{single}
-			}
-			if err := p.ValidateRealm(o.Realm.ServerURL, servers); err != nil {
-				return err
-			}
-		}
-		if o.Type == "urltest" {
-			if err := p.ValidateLatencyURL(o.URL); err != nil {
-				return err
-			}
-		}
-		if o.Tag != p.Relay {
+		tag, _ := o["tag"].(string)
+		if tag != p.Relay {
 			continue
 		}
 		matched++
-		switch o.Type {
-		case "trojan", "vless", "vmess", "hysteria2", "tuic":
-		default:
-			return errors.New("choose a fixed encrypted relay node")
-		}
-		if !publicLiteral(o.Server) || !o.TLS.Enabled || o.TLS.Insecure || o.Detour != "" {
-			return errors.New("relay needs a literal public endpoint, verified TLS and no chained selector")
+		relayNode = o
+		if err := validateRelayCandidate(o); err != nil {
+			return err
 		}
 	}
 	if matched != 1 {
 		return errors.New("approved regional DNS relay is unavailable")
 	}
-	fingerprint, err := fingerprintOutbound(outboundsJSON, p.Relay)
+	fingerprint, err := hashCanonicalOutbound(relayNode)
 	if err != nil || fingerprint != p.RelayFingerprint {
 		return errors.New("approve the current regional DNS relay endpoint before applying")
+	}
+	return nil
+}
+
+func (p Profile) validateOutboundEntry(o map[string]any) error {
+	server, _ := o["server"].(string)
+	if err := p.ValidateProxyHost(server); err != nil {
+		return err
+	}
+	typ, _ := o["type"].(string)
+	if typ == "hysteria2" {
+		if realm, ok := o["realm"].(map[string]any); ok {
+			if serverURL, _ := realm["server_url"].(string); serverURL != "" {
+				servers, err := parseSTUNServers(realm["stun_servers"])
+				if err != nil {
+					return err
+				}
+				if err := p.ValidateRealm(serverURL, servers); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if typ == "urltest" {
+		u, _ := o["url"].(string)
+		if err := p.ValidateLatencyURL(u); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func parseSTUNServers(raw any) ([]string, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	switch v := raw.(type) {
+	case string:
+		return []string{v}, nil
+	case []string:
+		return v, nil
+	case []any:
+		servers := make([]string, len(v))
+		for i, item := range v {
+			s, ok := item.(string)
+			if !ok {
+				return nil, errors.New("invalid Realm STUN server list")
+			}
+			servers[i] = s
+		}
+		return servers, nil
+	default:
+		return nil, errors.New("invalid Realm STUN server list")
+	}
+}
+
+func validateRelayCandidate(o map[string]any) error {
+	typ, _ := o["type"].(string)
+	switch typ {
+	case "trojan", "vless", "vmess", "hysteria2", "tuic":
+	default:
+		return errors.New("choose a fixed encrypted relay node")
+	}
+	server, _ := o["server"].(string)
+	detour, _ := o["detour"].(string)
+	tlsMap, _ := o["tls"].(map[string]any)
+	enabled, _ := tlsMap["enabled"].(bool)
+	insecure, _ := tlsMap["insecure"].(bool)
+	if !publicLiteral(server) || !enabled || insecure || detour != "" {
+		return errors.New("relay needs a literal public endpoint, verified TLS and no chained selector")
 	}
 	return nil
 }
@@ -193,23 +250,26 @@ func (p Profile) ValidateRealm(link string, servers []string) error {
 	return nil
 }
 
-func (p Profile) validateEndpoints(raw json.RawMessage) error {
-	if len(raw) == 0 {
+func (p Profile) validateEndpointsAny(raw any) error {
+	if raw == nil {
 		return nil
 	}
-	var endpoints []struct {
-		Type  string
-		Peers []struct{ Address string }
-	}
-	if json.Unmarshal(raw, &endpoints) != nil {
+	endpoints, ok := toMapSlice(raw)
+	if !ok {
 		return errors.New("invalid endpoints")
 	}
 	for _, endpoint := range endpoints {
-		if endpoint.Type == "wireguard" {
-			for _, peer := range endpoint.Peers {
-				if err := p.ValidateProxyHost(peer.Address); err != nil {
-					return err
-				}
+		if endpoint["type"] != "wireguard" {
+			continue
+		}
+		peers, ok := toMapSlice(endpoint["peers"])
+		if !ok {
+			return errors.New("invalid endpoints")
+		}
+		for _, peer := range peers {
+			addr, _ := peer["address"].(string)
+			if err := p.ValidateProxyHost(addr); err != nil {
+				return err
 			}
 		}
 	}
@@ -262,98 +322,101 @@ func Apply(raw []byte, p Profile, private []string) ([]byte, error) {
 	if p.Domains == "" {
 		return raw, nil
 	}
-	names, err := p.names(private)
-	if err != nil {
-		return nil, err
-	}
-	var root map[string]json.RawMessage
-	if json.Unmarshal(raw, &root) != nil {
+	var root map[string]any
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&root); err != nil || root == nil {
 		return nil, errors.New("invalid core configuration")
 	}
-	if err := p.validateEndpoints(root["endpoints"]); err != nil {
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return nil, errors.New("invalid core configuration")
+	}
+	if err := ApplyMap(root, p, private); err != nil {
 		return nil, err
 	}
-	if err := p.ValidateOutbounds(root["outbounds"]); err != nil {
-		return nil, err
+	return json.MarshalIndent(root, "", "  ")
+}
+
+// ApplyMap validates and injects exact-name regional DoH rules and domain-dial
+// resolution guards directly into an in-memory sing-box configuration map.
+func ApplyMap(root map[string]any, p Profile, private []string) error {
+	if p.Domains == "" {
+		return nil
 	}
-	var dns map[string]json.RawMessage
-	if json.Unmarshal(root["dns"], &dns) != nil || dns == nil {
-		return nil, errors.New("missing DNS configuration")
+	names, err := p.names(private)
+	if err != nil {
+		return err
 	}
-	var servers []map[string]any
-	var rules []map[string]any
-	if json.Unmarshal(dns["servers"], &servers) != nil {
-		return nil, errors.New("missing DNS servers")
+	if err := p.validateCoreTargets(root); err != nil {
+		return err
 	}
-	if r := dns["rules"]; len(r) > 0 && json.Unmarshal(r, &rules) != nil {
-		return nil, errors.New("invalid DNS rules")
+	dns, servers, rules, err := p.extractAndValidateDNS(root)
+	if err != nil {
+		return err
+	}
+	preferred, ordinary, err := partitionAndValidateDNSRules(rules, names)
+	if err != nil {
+		return err
+	}
+	route, routeRules, at, err := prepareScopeDomainDialsMap(root)
+	if err != nil {
+		return err
+	}
+	applyRegionalDNSMutations(dns, servers, preferred, ordinary, route, routeRules, at, p, names)
+	return nil
+}
+
+func (p Profile) validateCoreTargets(root map[string]any) error {
+	if err := p.validateEndpointsAny(root["endpoints"]); err != nil {
+		return err
+	}
+	rawOutbounds, hasOutbounds := root["outbounds"]
+	if !hasOutbounds {
+		return errors.New("missing outbounds")
+	}
+	outbounds, ok := toMapSlice(rawOutbounds)
+	if !ok {
+		return errors.New("missing outbounds")
+	}
+	return p.ValidateOutboundsMap(outbounds)
+}
+
+func (p Profile) extractAndValidateDNS(root map[string]any) (dns map[string]any, servers, rules []map[string]any, err error) {
+	dns, ok := root["dns"].(map[string]any)
+	if !ok || dns == nil {
+		return nil, nil, nil, errors.New("missing DNS configuration")
+	}
+	rawServers, hasServers := dns["servers"]
+	if !hasServers {
+		return nil, nil, nil, errors.New("missing DNS servers")
+	}
+	servers, ok = toMapSlice(rawServers)
+	if !ok {
+		return nil, nil, nil, errors.New("missing DNS servers")
+	}
+	rules, ok = toMapSlice(dns["rules"])
+	if !ok {
+		return nil, nil, nil, errors.New("invalid DNS rules")
 	}
 	if err := p.ValidateResolverServers(servers); err != nil {
-		return nil, err
+		return nil, nil, nil, err
 	}
 	for _, s := range servers {
 		if s["tag"] == ResolverTag {
-			return nil, errors.New("regional resolver already configured")
+			return nil, nil, nil, errors.New("regional resolver already configured")
 		}
 	}
-	// Support host-generated rule shapes. Reject ambiguous imported predicates,
-	// including a custom branch whose confidentiality requirements are unknown.
-	// Keep dynamic MagicDNS ownership ahead of public DNS exceptions.
-	var preferred, ordinary []map[string]any
-	for _, r := range rules {
-		if r["preferred_by"] != nil && r["action"] == "route" && len(r) == 3 {
-			preferred = append(preferred, r)
-			continue
-		}
-		ordinary = append(ordinary, r)
-		for k := range r {
-			switch k {
-			case "rcode":
-				if len(r) != 3 || r["action"] != "predefined" || r["rcode"] != "SERVFAIL" || r["domain_suffix"] == nil {
-					return nil, errors.New("unsupported predefined DNS rule")
-				}
-			case "action", "domain", "domain_suffix", "server", "clash_mode", "rule_set", "ip_is_private", "match_response":
-			default:
-				return nil, errors.New("regional DNS conflicts with custom DNS rules")
-			}
-		}
-		for _, k := range []string{"domain", "domain_suffix"} {
-			if v, ok := r[k]; ok {
-				var values []string
-				switch x := v.(type) {
-				case string:
-					values = []string{x}
-				case []any:
-					for _, entry := range x {
-						s, ok := entry.(string)
-						if !ok {
-							return nil, errors.New("invalid DNS match")
-						}
-						values = append(values, s)
-					}
-				default:
-					return nil, errors.New("invalid DNS match")
-				}
-				for _, s := range values {
-					for _, name := range names {
-						if strings.EqualFold(name, s) || (k == "domain_suffix" && within(name, s)) {
-							return nil, errors.New("regional domain overlaps an existing DNS route")
-						}
-					}
-				}
-			}
-		}
-		if r["action"] == "reject" && (r["match_response"] != true || r["ip_is_private"] != true) {
-			return nil, errors.New("regional DNS conflicts with DNS rejection policy")
-		}
-		if r["rule_set"] != nil {
-			sets, ok := r["rule_set"].([]any)
-			if !ok || len(sets) != 1 || (sets[0] != "rs-direct" && sets[0] != "rs-direct-domains") || r["clash_mode"] != "Rule" {
-				return nil, errors.New("regional DNS conflicts with an imported DNS rule set")
-			}
-		}
-	}
-	servers = append(servers, map[string]any{"type": "https", "tag": ResolverTag, "server": p.ResolverIP, "detour": p.Relay, "tls": map[string]any{"enabled": true, "server_name": p.TLSName}})
+	return dns, servers, rules, nil
+}
+
+func applyRegionalDNSMutations(dns map[string]any, servers, preferred, ordinary []map[string]any, route map[string]any, routeRules []any, at int, p Profile, names []string) {
+	servers = append(servers, map[string]any{
+		"type":   "https",
+		"tag":    ResolverTag,
+		"server": p.ResolverIP,
+		"detour": p.Relay,
+		"tls":    map[string]any{"enabled": true, "server_name": p.TLSName},
+	})
 	scoped := []map[string]any{
 		{"domain": names, "action": "evaluate", "tag": ResolverTag, "server": ResolverTag, "remove_client_subnet": true, "disable_cache": true},
 		{"match_response": ResolverTag, "ip_is_private": true, "action": "reject"},
@@ -361,11 +424,121 @@ func Apply(raw []byte, p Profile, private []string) ([]byte, error) {
 		// Evaluation failure cannot reach a generic resolver.
 		{"domain": names, "action": "predefined", "rcode": "SERVFAIL"},
 	}
-	dns["servers"], _ = json.Marshal(servers)
-	dns["rules"], _ = json.Marshal(append(append(preferred, scoped...), ordinary...))
-	root["dns"], _ = json.Marshal(dns)
-	if err := scopeDomainDials(root, names, false); err != nil {
-		return nil, err
+	dns["servers"] = servers
+	dns["rules"] = append(append(preferred, scoped...), ordinary...)
+	dialNames := slices.Clone(names)
+	for _, name := range names {
+		dialNames = append(dialNames, name+".")
 	}
-	return json.MarshalIndent(root, "", "  ")
+	guard := map[string]any{"domain": dialNames, "action": "resolve", "disable_cache": true}
+	route["rules"] = slices.Insert(routeRules, at, any(guard))
+}
+
+// partitionAndValidateDNSRules keeps dynamic MagicDNS ownership ahead of
+// public DNS exceptions and rejects ambiguous or overlapping DNS rule shapes.
+func partitionAndValidateDNSRules(rules []map[string]any, names []string) (preferred, ordinary []map[string]any, err error) {
+	for _, r := range rules {
+		if r["preferred_by"] != nil && r["action"] == "route" && len(r) == 3 {
+			preferred = append(preferred, r)
+			continue
+		}
+		ordinary = append(ordinary, r)
+		if err := validateOrdinaryDNSRule(r, names); err != nil {
+			return nil, nil, err
+		}
+	}
+	return preferred, ordinary, nil
+}
+
+func validateOrdinaryDNSRule(r map[string]any, names []string) error {
+	for k := range r {
+		switch k {
+		case "rcode":
+			if len(r) != 3 || r["action"] != "predefined" || r["rcode"] != "SERVFAIL" || r["domain_suffix"] == nil {
+				return errors.New("unsupported predefined DNS rule")
+			}
+		case "action", "domain", "domain_suffix", "server", "clash_mode", "rule_set", "ip_is_private", "match_response":
+		default:
+			return errors.New("regional DNS conflicts with custom DNS rules")
+		}
+	}
+	for _, k := range []string{"domain", "domain_suffix"} {
+		if v, ok := r[k]; ok {
+			values, err := extractDomainMatchValues(v)
+			if err != nil {
+				return err
+			}
+			for _, s := range values {
+				for _, name := range names {
+					if strings.EqualFold(name, s) || (k == "domain_suffix" && within(name, s)) {
+						return errors.New("regional domain overlaps an existing DNS route")
+					}
+				}
+			}
+		}
+	}
+	if r["action"] == "reject" && (r["match_response"] != true || r["ip_is_private"] != true) {
+		return errors.New("regional DNS conflicts with DNS rejection policy")
+	}
+	if r["rule_set"] != nil {
+		sets, ok := toStringSlice(r["rule_set"])
+		if !ok || len(sets) != 1 || (sets[0] != "rs-direct" && sets[0] != "rs-direct-domains") || r["clash_mode"] != "Rule" {
+			return errors.New("regional DNS conflicts with an imported DNS rule set")
+		}
+	}
+	return nil
+}
+
+func extractDomainMatchValues(v any) ([]string, error) {
+	if s, ok := v.(string); ok {
+		return []string{s}, nil
+	}
+	values, ok := toStringSlice(v)
+	if !ok {
+		return nil, errors.New("invalid DNS match")
+	}
+	return values, nil
+}
+
+func toMapSlice(v any) ([]map[string]any, bool) {
+	switch s := v.(type) {
+	case nil:
+		return nil, true
+	case []map[string]any:
+		return s, true
+	case []any:
+		out := make([]map[string]any, len(s))
+		for i, item := range s {
+			if item == nil {
+				continue
+			}
+			m, ok := item.(map[string]any)
+			if !ok {
+				return nil, false
+			}
+			out[i] = m
+		}
+		return out, true
+	default:
+		return nil, false
+	}
+}
+
+func toStringSlice(v any) ([]string, bool) {
+	switch s := v.(type) {
+	case []string:
+		return s, true
+	case []any:
+		out := make([]string, len(s))
+		for i, entry := range s {
+			str, ok := entry.(string)
+			if !ok {
+				return nil, false
+			}
+			out[i] = str
+		}
+		return out, true
+	default:
+		return nil, false
+	}
 }

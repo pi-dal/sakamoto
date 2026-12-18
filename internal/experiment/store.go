@@ -1,10 +1,12 @@
 package experiment
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -121,6 +123,89 @@ func ProxyOutbound(raw []byte) (string, error) {
 		}
 	}
 	return "", errors.New("no explicit proxy outbound")
+}
+
+// ProxyOutboundMap extracts the configured chain exit from an in-memory sing-box config map.
+func ProxyOutboundMap(root map[string]any) (string, error) {
+	route, _ := root["route"].(map[string]any)
+	rules, ok := toAnySlice(route["rules"])
+	if !ok {
+		return "", errors.New("no explicit proxy outbound")
+	}
+	for _, item := range rules {
+		rule, _ := item.(map[string]any)
+		sets, ok := toStringSlice(rule["rule_set"])
+		outbound, _ := rule["outbound"].(string)
+		if ok && len(sets) == 1 && sets[0] == "rs-proxy" && outbound != "" {
+			return outbound, nil
+		}
+	}
+	return "", errors.New("no explicit proxy outbound")
+}
+
+func decodeJSONMap(raw []byte) (map[string]any, error) {
+	var root map[string]any
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&root); err != nil {
+		return nil, err
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return nil, errors.New("unexpected trailing JSON data")
+	}
+	return root, nil
+}
+
+func toAnySlice(v any) ([]any, bool) {
+	switch s := v.(type) {
+	case nil:
+		return nil, true
+	case []any:
+		return s, true
+	case []map[string]any:
+		out := make([]any, len(s))
+		for i, m := range s {
+			out[i] = m
+		}
+		return out, true
+	default:
+		return nil, false
+	}
+}
+
+func toStringSlice(v any) ([]string, bool) {
+	switch s := v.(type) {
+	case []string:
+		return s, true
+	case []any:
+		out := make([]string, 0, len(s))
+		for _, item := range s {
+			str, ok := item.(string)
+			if !ok {
+				return nil, false
+			}
+			out = append(out, str)
+		}
+		return out, true
+	default:
+		return nil, false
+	}
+}
+
+func intFromAny(v any) (int, bool) {
+	switch n := v.(type) {
+	case int:
+		return n, true
+	case int64:
+		return int(n), true
+	case float64:
+		return int(n), float64(int(n)) == n
+	case json.Number:
+		i, err := n.Int64()
+		return int(i), err == nil
+	default:
+		return 0, false
+	}
 }
 
 // AddRule inserts learned names after explicit DIRECT rules but before explicit

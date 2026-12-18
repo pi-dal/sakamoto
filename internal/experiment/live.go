@@ -19,67 +19,93 @@ const LiveRuleFileName = "auto-proxy-rules.json"
 // PrepareLiveRules is a generation operation, never an activation operation.
 // The native local rule-set watcher later replaces domain matching in place.
 func PrepareLiveRules(raw []byte, dir string, committed []string) ([]byte, error) {
-	proxy, err := ProxyOutbound(raw)
+	root, err := decodeJSONMap(raw)
 	if err != nil {
 		return nil, err
 	}
-	var root map[string]any
-	if err := json.Unmarshal(raw, &root); err != nil {
+	if err := PrepareLiveRulesMap(root, dir, committed); err != nil {
 		return nil, err
 	}
+	return json.MarshalIndent(root, "", "  ")
+}
+
+// PrepareLiveRulesMap mutates an in-memory sing-box configuration map to wire
+// the live auto-proxy rule-set before the explicit rs-proxy route rule.
+func PrepareLiveRulesMap(root map[string]any, dir string, committed []string) error {
+	proxy, err := ProxyOutboundMap(root)
+	if err != nil {
+		return err
+	}
+	route, rules, sets, err := extractLiveRouteState(root)
+	if err != nil {
+		return err
+	}
+	next, inserted := rewriteLiveRules(rules, proxy, committed)
+	if !inserted {
+		return fmt.Errorf("missing explicit proxy rule")
+	}
+	path, err := filepath.Abs(filepath.Join(dir, LiveRuleFileName))
+	if err != nil {
+		return err
+	}
+	route["rules"] = next
+	route["rule_set"] = append(sets, map[string]any{"type": "local", "tag": LiveRuleSetTag, "format": "source", "path": path})
+	return nil
+}
+
+func extractLiveRouteState(root map[string]any) (route map[string]any, rules, sets []any, err error) {
 	route, ok := root["route"].(map[string]any)
 	if !ok {
-		return nil, fmt.Errorf("missing route")
+		return nil, nil, nil, fmt.Errorf("missing route")
 	}
-	rules, ok := route["rules"].([]any)
+	if route["rules"] == nil {
+		return nil, nil, nil, fmt.Errorf("missing route rules")
+	}
+	rules, ok = toAnySlice(route["rules"])
 	if !ok {
-		return nil, fmt.Errorf("missing route rules")
+		return nil, nil, nil, fmt.Errorf("missing route rules")
 	}
-	sets, _ := route["rule_set"].([]any)
+	sets, _ = toAnySlice(route["rule_set"])
 	for _, item := range sets {
 		set, _ := item.(map[string]any)
 		if set["tag"] == LiveRuleSetTag {
-			return nil, fmt.Errorf("reserved automatic rule-set already exists")
+			return nil, nil, nil, fmt.Errorf("reserved automatic rule-set already exists")
 		}
 	}
+	return route, rules, sets, nil
+}
+
+func rewriteLiveRules(rules []any, proxy string, committed []string) ([]any, bool) {
 	old := slices.Clone(committed)
 	sort.Strings(old)
 	next := make([]any, 0, len(rules)+1)
 	inserted := false
 	for _, item := range rules {
 		rule, _ := item.(map[string]any)
-		// Remove only the exact legacy rule described by committed state.
-		if len(old) > 0 && len(rule) == 3 && rule["action"] == "route" && rule["outbound"] == proxy {
-			if names, ok := rule["domain"].([]any); ok {
-				values := make([]string, 0, len(names))
-				for _, value := range names {
-					if value, ok := value.(string); ok {
-						values = append(values, value)
-					}
-				}
-				sort.Strings(values)
-				if slices.Equal(values, old) {
-					continue
-				}
-			}
+		if isMatchingLegacyLearnedRule(rule, proxy, old) {
+			continue
 		}
-		refs, _ := rule["rule_set"].([]any)
+		refs, _ := toStringSlice(rule["rule_set"])
 		if !inserted && len(refs) == 1 && refs[0] == "rs-proxy" {
 			next = append(next, map[string]any{"rule_set": []string{LiveRuleSetTag}, "action": "route", "outbound": proxy})
 			inserted = true
 		}
 		next = append(next, item)
 	}
-	if !inserted {
-		return nil, fmt.Errorf("missing explicit proxy rule")
+	return next, inserted
+}
+
+func isMatchingLegacyLearnedRule(rule map[string]any, proxy string, sortedCommitted []string) bool {
+	if len(sortedCommitted) == 0 || len(rule) != 3 || rule["action"] != "route" || rule["outbound"] != proxy {
+		return false
 	}
-	path, err := filepath.Abs(filepath.Join(dir, LiveRuleFileName))
-	if err != nil {
-		return nil, err
+	values, ok := toStringSlice(rule["domain"])
+	if !ok {
+		return false
 	}
-	route["rules"] = next
-	route["rule_set"] = append(sets, map[string]any{"type": "local", "tag": LiveRuleSetTag, "format": "source", "path": path})
-	return json.MarshalIndent(root, "", "  ")
+	sorted := slices.Clone(values)
+	sort.Strings(sorted)
+	return slices.Equal(sorted, sortedCommitted)
 }
 
 func LiveRulesReady(raw []byte, dir string) bool {

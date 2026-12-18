@@ -17,7 +17,7 @@ import (
 	"github.com/pi-dal/sakamoto/pkg/mobileconf"
 )
 
-func parseShareLinks(path string) ([]map[string]any, error) {
+func parseShareLinks(path string, rep *reporter) ([]map[string]any, error) {
 	f, err := os.Open(path)
 	if os.IsNotExist(err) || path == "" {
 		return nil, nil
@@ -34,16 +34,16 @@ func parseShareLinks(path string) ([]map[string]any, error) {
 	if err := sc.Err(); err != nil {
 		return nil, err
 	}
-	return parseShareLines(lines)
+	return parseShareLines(lines, rep)
 }
 
 // parseShareLines delegates to the shared implementation in pkg/mobileconf,
 // which also backs the iOS manual-node validation. Notices (nested sub://
 // links) keep flowing to the host report as before.
-func parseShareLines(lines []string) ([]map[string]any, error) {
+func parseShareLines(lines []string, rep *reporter) ([]map[string]any, error) {
 	nodes, notices, err := mobileconf.ParseShareLinesChecked(lines)
 	for _, notice := range notices {
-		reportf("%s", notice)
+		rep.printf("%s", notice)
 	}
 	return nodes, err
 }
@@ -51,7 +51,7 @@ func parseShareLines(lines []string) ([]map[string]any, error) {
 // ---------------- Subscription fetching ----------------
 
 // fetchSub detects sing-box JSON, Clash YAML, or base64 share-link feeds.
-func fetchSub(src config.SubSource, hc *http.Client) ([]map[string]any, error) {
+func fetchSub(src config.SubSource, hc *http.Client, rep *reporter) ([]map[string]any, error) {
 	resp, err := hc.Get(src.URL)
 	if err != nil {
 		return nil, fmt.Errorf("subscription %s fetch failed: %s", src.Name, errString(err))
@@ -132,7 +132,7 @@ func fetchSub(src config.SubSource, hc *http.Client) ([]map[string]any, error) {
 		if dec, err := base64.StdEncoding.DecodeString(txt); err == nil {
 			txt = string(dec)
 		}
-		nodes, err = parseShareLines(strings.Split(txt, "\n"))
+		nodes, err = parseShareLines(strings.Split(txt, "\n"), rep)
 		if err != nil {
 			return nil, err
 		}
@@ -140,7 +140,7 @@ func fetchSub(src config.SubSource, hc *http.Client) ([]map[string]any, error) {
 	if len(nodes) == 0 {
 		return nil, fmt.Errorf("subscription %s contains no supported nodes (%s)", src.Name, format)
 	}
-	reportf("  subscription %s: %d nodes (%s)\n", src.Name, len(nodes), format)
+	rep.printf("  subscription %s: %d nodes (%s)\n", src.Name, len(nodes), format)
 	return nodes, nil
 }
 

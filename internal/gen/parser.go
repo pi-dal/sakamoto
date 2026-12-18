@@ -12,7 +12,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
-	"sync"
 
 	"github.com/pi-dal/sakamoto/pkg/mobileconf"
 )
@@ -22,10 +21,6 @@ import (
 type buckets = mobileconf.Buckets
 
 const maxConfBytes = 16 << 20 // Allow large ad lists, but reject unbounded responses.
-var reportMu sync.Mutex
-var reportOutput io.Writer = os.Stdout
-
-func reportf(format string, args ...any) { _, _ = fmt.Fprintf(reportOutput, format, args...) }
 
 var errorURL = regexp.MustCompile(`https?://[^\s"']+`)
 
@@ -152,8 +147,8 @@ func ruleSetFetcher(hc *http.Client) func(source, target string, add func(line s
 	}
 }
 
-func parseConf(path string, hc *http.Client) (*parsedConf, error) {
-	return parseConfRec(path, hc, map[string]bool{})
+func parseConf(path string, hc *http.Client, rep *reporter) (*parsedConf, error) {
+	return parseConfRec(path, hc, map[string]bool{}, rep)
 }
 
 var mergedGeneralKeys = map[string]bool{
@@ -174,7 +169,7 @@ func joinUniqueCSV(primary, inherited string) string {
 	return strings.Join(result, ",")
 }
 
-func parseConfRec(path string, hc *http.Client, seen map[string]bool) (*parsedConf, error) {
+func parseConfRec(path string, hc *http.Client, seen map[string]bool, rep *reporter) (*parsedConf, error) {
 	if len(seen) >= 8 {
 		return nil, fmt.Errorf("configuration include depth exceeds 8 levels")
 	}
@@ -194,9 +189,13 @@ func parseConfRec(path string, hc *http.Client, seen map[string]bool) (*parsedCo
 	if err != nil {
 		return nil, err
 	}
+	var reportFn func(string, ...any)
+	if rep != nil {
+		reportFn = rep.printf
+	}
 	doc, err := mobileconf.ParseDocument(string(body), mobileconf.Hooks{
 		FetchRuleSet: ruleSetFetcher(hc),
-		Report:       reportf,
+		Report:       reportFn,
 	})
 	if err != nil {
 		return nil, err
@@ -214,11 +213,11 @@ func parseConfRec(path string, hc *http.Client, seen map[string]bool) (*parsedCo
 		if err != nil {
 			return nil, fmt.Errorf("invalid include source")
 		}
-		sub, err := parseConfRec(includePath, hc, seen)
+		sub, err := parseConfRec(includePath, hc, seen, rep)
 		if err != nil {
 			return nil, fmt.Errorf("cannot merge include %s: %v (keep relative rule files alongside the conf)", displaySource(inc), errString(err))
 		}
-		reportf("  + merged include\n")
+		rep.printf("  + merged include\n")
 		for tgt, m := range sub.bk {
 			for k, s := range m {
 				if p.bk[tgt] == nil {

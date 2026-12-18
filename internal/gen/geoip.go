@@ -106,6 +106,10 @@ func downloadGeoIP(hc *http.Client, cc string) ([]byte, error) {
 // and kept if the refresh fails. The cache is best-effort: failing to update
 // it never fails generation.
 func obtainGeoIP(hc *http.Client, cc, target, cacheDir string) error {
+	return obtainGeoIPWithReport(hc, cc, target, cacheDir, nil)
+}
+
+func obtainGeoIPWithReport(hc *http.Client, cc, target, cacheDir string, rep *reporter) error {
 	lower := strings.ToLower(cc)
 	if cacheDir == "" {
 		if _, _, ok := readValidGeoIP(target); ok {
@@ -118,7 +122,7 @@ func obtainGeoIP(hc *http.Client, cc, target, cacheDir string) error {
 		if err := writeAtomic(target, data); err != nil {
 			return fmt.Errorf("save geoip-%s: %w", cc, err)
 		}
-		reportf("  geoip-%s.srs downloaded\n", lower)
+		rep.printf("  geoip-%s.srs downloaded\n", lower)
 		return nil
 	}
 	cached := filepath.Join(cacheDir, "geoip-"+lower+".srs")
@@ -129,12 +133,12 @@ func obtainGeoIP(hc *http.Client, cc, target, cacheDir string) error {
 		case err == nil:
 			data = fresh
 			if writeAtomic(cached, fresh) != nil {
-				reportf("  geoip-%s.srs downloaded; cache not updated\n", lower)
+				rep.printf("  geoip-%s.srs downloaded; cache not updated\n", lower)
 			} else {
-				reportf("  geoip-%s.srs downloaded\n", lower)
+				rep.printf("  geoip-%s.srs downloaded\n", lower)
 			}
 		case ok:
-			reportf("  geoip-%s.srs refresh failed; using cached copy\n", lower)
+			rep.printf("  geoip-%s.srs refresh failed; using cached copy\n", lower)
 		default:
 			return fmt.Errorf("download geoip-%s: %w", cc, err)
 		}
