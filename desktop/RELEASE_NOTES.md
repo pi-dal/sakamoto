@@ -1,3 +1,15 @@
+# Desktop 0.2.34
+
+This release reduces runtime I/O, IPC overhead and binary size across the
+shared desktop client, bundled CLI and core supervisor:
+
+- Visible menu bar refreshes reuse file-identity-cached configuration and regional-DNS checks instead of re-reading YAML/JSON multiple times per tick, and cache macOS VPN conflict probes with lifecycle invalidation.
+- Mode switches, group selections and URL tests reuse the active live gRPC stream client and cached group snapshots instead of dialing ephemeral connections or opening extra group streams.
+- The configuration generator removes global lock serialization across network fetches, collapses multi-pass full-JSON re-marshaling into in-memory map mutations, and decomposes `gen.Run` into small stage functions.
+- The watcher caches maintenance-hold state off per-batch event loops, the supervisor line-buffers child stdout/stderr streams independently, and all packaged macOS/Windows/Linux desktop, CLI and rescue binaries apply the shared Go compiler size profile.
+
+Behavior, recovery policy and configuration formats are unchanged.
+
 # Desktop 0.2.33
 
 This is a performance release. The shared desktop client and TUI use fewer

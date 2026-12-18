@@ -35,6 +35,20 @@ activation.
 
 ## Core stability and repair
 
+iOS **0.1.34 (44)** is a second-pass performance and shared-core unification
+release. Live PacketTunnel reloads skip redundant in-extension `LibboxCheckConfig`
+passes when the incoming payload matches the main app's SHA-256 preflight
+receipt, lowering peak NetworkExtension reload memory under the 50 MB ceiling.
+`HomeModel` subscribes only to Home-relevant store projections, `DataView`
+coalesces high-frequency connection bursts over 100 ms windows and reuses a
+static log timestamp formatter, `@MainActor` `UserDefaults.synchronize()` flushes
+are removed, and extension experiment handlers gate idle connection events before
+bridging and skip duplicate status writes. Proxy-chain graph rewriting, node-link
+endpoint editing and selector group-default persistence now delegate to the
+shared Go `mobilecore` implementation, and the generator mutates in-memory maps
+without intermediate disk/JSON round-trips. Behavior, recovery policy, VPN policy
+and native sing-box versions are unchanged.
+
 iOS **0.1.33 (43)** is a performance release. UI lists parse outbound JSON once
 per render instead of quadratically; URL-test and Tailscale ping waits are
 event-driven rather than fixed sleeps or polling. The provider pauses experiment
