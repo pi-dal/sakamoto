@@ -36,7 +36,7 @@ object ExperimentRuntime {
     private var lastVerificationAt = 0L
     private var persistVerified: ((ConfigRepository.StagedConfig, ConfigRepository.StagedConfig) -> Unit)? = null
     private var updateDomains: ((String) -> Unit)? = null
-    private var context: Context? = null
+    @Volatile private var context: Context? = null
     private val schedule = ExperimentProbeSchedule()
     private var wakeups = Channel<Unit>(Channel.CONFLATED)
     private var recoveryJob: Job? = null
@@ -298,9 +298,10 @@ object ExperimentRuntime {
         val now = System.currentTimeMillis()
         while (iterator.hasNext()) {
             val event = iterator.next()
-            if (event.type.toLong() !in setOf(Libbox.ConnectionEventNew, Libbox.ConnectionEventClosed)) continue
+            val eventType = event.type.toLong()
+            if (eventType != Libbox.ConnectionEventNew && eventType != Libbox.ConnectionEventClosed) continue
             val c = event.connection ?: continue
-            val candidate = tracker?.observeConnectionJSON(event.id, c.domain, c.destination, c.network, c.outbound, c.rule, event.type.toLong() == Libbox.ConnectionEventClosed, c.downlinkTotal, now).orEmpty()
+            val candidate = tracker?.observeConnectionJSON(event.id, c.domain, c.destination, c.network, c.outbound, c.rule, eventType == Libbox.ConnectionEventClosed, c.downlinkTotal, now).orEmpty()
             if (activeSettings.mode == "auto") queueCandidate(candidate)
         }
     }
@@ -312,16 +313,22 @@ object ExperimentRuntime {
         val healthy = observation != null && observation.delay > 0 && observation.testedAt >= fresh
         queueCandidate(tracker?.observeFailureJSON(message, System.currentTimeMillis(), healthy, activeSettings.mode == "auto", activeSettings.cfRegion).orEmpty())
     }
-    @Synchronized private fun queueCandidate(candidate: String) {
+    private fun queueCandidate(candidate: String) {
         if (candidate.isEmpty() || _status.value.pending || settling || MobilecoreRuntime.state.value.configState != "Clean" || MobilecoreRuntime.state.value.routingMode.lowercase() != "rule") return
         val observation = FallbackDecision.selectedObservation(CommandClientRuntime.groups.value) ?: return
         val now = System.currentTimeMillis()
         if (observation.delay <= 0 || observation.testedAt < maxOf(healthSince, now / 1000 - 120)) return
-        learningCooldown.entries.removeAll { it.value <= now }
+        val ctx = context ?: return
+        val known = learned(ctx)
         val domain = JSONObject(candidate).getString("domain")
-        if (domain in learned(context ?: return) || domain in learningCooldown || learningCooldown.size >= 1024 || now - lastVerificationAt < 30_000) return
-        if (attempts.trySend(candidate).isSuccess) {
-            learningCooldown[domain] = now + 300_000; lastVerificationAt = now
+        if (domain in known) return
+        synchronized(this) {
+            if (context == null || _status.value.pending || settling || MobilecoreRuntime.state.value.configState != "Clean" || MobilecoreRuntime.state.value.routingMode.lowercase() != "rule") return
+            learningCooldown.entries.removeAll { it.value <= now }
+            if (domain in learningCooldown || learningCooldown.size >= 1024 || now - lastVerificationAt < 30_000) return
+            if (attempts.trySend(candidate).isSuccess) {
+                learningCooldown[domain] = now + 300_000; lastVerificationAt = now
+            }
         }
     }
     private suspend fun promote(context: Context, candidateJSON: String) {

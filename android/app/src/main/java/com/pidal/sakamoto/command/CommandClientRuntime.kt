@@ -1,13 +1,15 @@
 package com.pidal.sakamoto.command
 
-import kotlinx.coroutines.launch
+import com.pidal.sakamoto.runtime.ConfigRepository
 import com.pidal.sakamoto.runtime.MobilecoreRuntime
 import com.pidal.sakamoto.runtime.TailscaleBinding
+import com.pidal.sakamoto.runtime.TailscalePingOutcome
 import com.pidal.sakamoto.runtime.TailscaleRuntime
 import io.nekohasekai.libbox.CommandClient
 import io.nekohasekai.libbox.CommandClientHandler
 import io.nekohasekai.libbox.CommandClientOptions
 import io.nekohasekai.libbox.ConnectionEvents
+import io.nekohasekai.libbox.Connections
 import io.nekohasekai.libbox.Libbox
 import io.nekohasekai.libbox.LogIterator
 import io.nekohasekai.libbox.OutboundGroupIterator
@@ -19,6 +21,20 @@ import io.nekohasekai.libbox.TailscalePingResult
 import io.nekohasekai.libbox.TailscaleStatusHandler
 import io.nekohasekai.libbox.TailscaleStatusSubscription
 import io.nekohasekai.libbox.TailscaleStatusUpdate
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * App-process side of the libbox command channel — the Android mirror of the
@@ -41,6 +57,105 @@ import io.nekohasekai.libbox.TailscaleStatusUpdate
  */
 object CommandClientRuntime : CommandClientHandler {
 
+    data class TrafficSnapshot(
+        val connectionsIn: Int,
+        val connectionsOut: Int,
+        val uplink: Long,
+        val downlink: Long,
+    )
+
+    data class ConnectionRow(
+        val id: String,
+        val name: String,
+        val source: String,
+        val destination: String,
+        val outbound: String,
+        val rule: String,
+        val closed: Boolean,
+    )
+
+    internal interface ConnectionBatch {
+        fun forwardToExperiment()
+        fun applyTo(tracker: ConnectionTracker)
+    }
+
+    internal interface ConnectionTracker {
+        fun apply(batch: ConnectionBatch)
+        fun snapshotRows(limit: Int = 100): List<ConnectionRow>
+    }
+
+    internal interface PingSessionHandle : AutoCloseable {
+        override fun close()
+    }
+
+    internal interface TailscalePingCallbacks {
+        fun onPingResult(outcome: TailscalePingOutcome)
+        fun onError(message: String?)
+    }
+
+    internal interface PingClient {
+        fun startPing(endpointTag: String, peerIP: String, callbacks: TailscalePingCallbacks): PingSessionHandle
+    }
+
+    private class LibboxConnectionBatch(private val events: ConnectionEvents) : ConnectionBatch {
+        override fun forwardToExperiment() {
+            com.pidal.sakamoto.runtime.ExperimentRuntime.connection(events)
+        }
+
+        override fun applyTo(tracker: ConnectionTracker) {
+            tracker.apply(this)
+        }
+
+        fun applyNative(list: Connections) {
+            list.applyEvents(events)
+        }
+    }
+
+    private class LibboxConnectionTracker : ConnectionTracker {
+        private val list = Libbox.newConnections()
+
+        override fun apply(batch: ConnectionBatch) {
+            (batch as LibboxConnectionBatch).applyNative(list)
+        }
+
+        override fun snapshotRows(limit: Int): List<ConnectionRow> {
+            list.sortByDate()
+            val iterator = list.iterator()
+            val rows = mutableListOf<ConnectionRow>()
+            while (iterator.hasNext() && rows.size < limit) {
+                val connection = iterator.next()
+                rows.add(
+                    ConnectionRow(
+                        id = connection.id,
+                        name = connection.domain.ifEmpty { connection.destination },
+                        source = connection.source,
+                        destination = connection.destination,
+                        outbound = connection.outbound,
+                        rule = connection.rule,
+                        closed = connection.closedAt != 0L,
+                    ),
+                )
+            }
+            return rows
+        }
+    }
+
+    private sealed interface IntakeEvent {
+        val generation: Long
+
+        data class Connections(
+            override val generation: Long,
+            val data: Boolean,
+            val learning: Boolean,
+            val batch: ConnectionBatch,
+        ) : IntakeEvent
+
+        data class Logs(
+            override val generation: Long,
+            val messages: List<String>,
+        ) : IntakeEvent
+    }
+
     @Volatile private var client: CommandClient? = null
     private val actionGeneration = java.util.concurrent.atomic.AtomicLong()
 
@@ -48,25 +163,185 @@ object CommandClientRuntime : CommandClientHandler {
         private fun lifecycle(action: () -> Unit) = synchronized(CommandClientRuntime) {
             if (actionGeneration.get() == generation && client != null) action()
         }
+
         override fun connected() = lifecycle { CommandClientRuntime.connected() }
         override fun disconnected(message: String?) = lifecycle { CommandClientRuntime.disconnected(message) }
         override fun writeGroups(message: OutboundGroupIterator?) { writeGroupSnapshot(message, generation) }
-        override fun initializeClashMode(modeList: StringIterator?, currentMode: String?) = lifecycle { CommandClientRuntime.initializeClashMode(modeList, currentMode) }
-        override fun updateClashMode(newMode: String?) = lifecycle { CommandClientRuntime.updateClashMode(newMode) }
+
+        override fun initializeClashMode(modeList: StringIterator?, currentMode: String?) {
+            val updated = synchronized(CommandClientRuntime) {
+                if (actionGeneration.get() == generation && client != null && currentMode != null) {
+                    MobilecoreRuntime.setRoutingMode(currentMode)
+                    true
+                } else false
+            }
+            if (updated) com.pidal.sakamoto.runtime.ExperimentRuntime.modeChanged()
+        }
+
+        override fun updateClashMode(newMode: String?) {
+            val updated = synchronized(CommandClientRuntime) {
+                if (actionGeneration.get() == generation && client != null && newMode != null) {
+                    MobilecoreRuntime.setRoutingMode(newMode)
+                    true
+                } else false
+            }
+            if (updated) com.pidal.sakamoto.runtime.ExperimentRuntime.modeChanged()
+        }
     }
+
     @Volatile private var dataVisible = false
     private val learningEnabled = java.util.concurrent.atomic.AtomicBoolean()
     private var observer: CommandClient? = null
     private val observerGeneration = java.util.concurrent.atomic.AtomicLong()
+    private val observerConfigLock = Any()
     private val observerExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
-    private val observerScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO)
+    private val observerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    @Synchronized fun setDataVisible(value: Boolean) {
-        if (dataVisible == value) return
-        dataVisible = value
+    private val intakeDispatcher = java.util.concurrent.Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "sakamoto-observer-intake").apply { isDaemon = true }
+    }.asCoroutineDispatcher()
+    private val intakeScope = CoroutineScope(SupervisorJob() + intakeDispatcher)
+    private val intakeChannel = Channel<IntakeEvent>(Channel.UNLIMITED)
+
+    @Volatile internal var trackerFactory: () -> ConnectionTracker = { LibboxConnectionTracker() }
+    @Volatile internal var connectionCoalesceMillis: Long = 200L
+    @Volatile internal var logObserver: (String) -> Unit = com.pidal.sakamoto.runtime.ExperimentRuntime::log
+    @Volatile internal var observerConnector: (Long, Boolean, Boolean) -> Unit = ::connectNativeObserver
+
+    private val _channelConnected = MutableStateFlow(false)
+    val channelConnected: StateFlow<Boolean> = _channelConnected
+
+    private val _statusFlow = MutableStateFlow<TrafficSnapshot?>(null)
+    val statusFlow: StateFlow<TrafficSnapshot?> = _statusFlow.asStateFlow()
+
+    private val _groupsSummaryFlow = MutableStateFlow("")
+    val groupsSummaryFlow: StateFlow<String> = _groupsSummaryFlow.asStateFlow()
+
+    private val _connectionsFlow = MutableStateFlow<List<ConnectionRow>>(emptyList())
+    val connectionsFlow: StateFlow<List<ConnectionRow>> = _connectionsFlow.asStateFlow()
+
+    /** Latest status message for the Data page (atomic ref, UI reads copy). */
+    @Volatile
+    var lastStatus: StatusMessage? = null
+        private set
+
+    @Volatile
+    var lastGroupsSummary: String = ""
+        private set
+
+    @Volatile
+    var connections: List<ConnectionRow> = emptyList()
+        private set
+
+    private val _groups = MutableStateFlow<List<ConfigRepository.Group>>(emptyList())
+    val groups: StateFlow<List<ConfigRepository.Group>> = _groups
+
+    private val directTrackerLock = Any()
+    private var directConnectionTracker: ConnectionTracker? = null
+
+    init {
+        intakeScope.launch {
+            var activeTracker: ConnectionTracker? = null
+            var activeTrackerGen = -1L
+            var dirtyGen = -1L
+            var scheduledGen = -1L
+            var flushJob: Job? = null
+
+            for (event in intakeChannel) {
+                if (observerGeneration.get() != event.generation || !channelConnected.value) continue
+                try {
+                    when (event) {
+                        is IntakeEvent.Logs -> {
+                            for (message in event.messages) {
+                                if (observerGeneration.get() != event.generation || !channelConnected.value) break
+                                logObserver(message)
+                            }
+                        }
+
+                        is IntakeEvent.Connections -> {
+                            if (event.learning) {
+                                event.batch.forwardToExperiment()
+                            }
+                            if (event.data && observerGeneration.get() == event.generation && channelConnected.value && dataVisible) {
+                                if (activeTracker == null || activeTrackerGen != event.generation) {
+                                    flushJob?.cancel()
+                                    flushJob = null
+                                    activeTracker = trackerFactory()
+                                    activeTrackerGen = event.generation
+                                }
+                                event.batch.applyTo(activeTracker!!)
+                                dirtyGen = event.generation
+                                if (flushJob?.isActive != true || scheduledGen != event.generation) {
+                                    flushJob?.cancel()
+                                    scheduledGen = event.generation
+                                    val gen = event.generation
+                                    val delayMs = connectionCoalesceMillis
+                                    flushJob = launch {
+                                        if (delayMs > 0L) delay(delayMs)
+                                        if (dirtyGen == gen && observerGeneration.get() == gen && channelConnected.value && dataVisible) {
+                                            val rows = activeTracker?.snapshotRows(100) ?: emptyList()
+                                            publishConnectionRows(gen, rows)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
+    private fun clearObservationStateLocked() {
         lastStatus = null
-        connectionList = null; connections = emptyList()
-        reconfigureObserver()
+        _statusFlow.value = null
+        connections = emptyList()
+        _connectionsFlow.value = emptyList()
+    }
+
+    private fun clearAllUiStateLocked() {
+        clearObservationStateLocked()
+        _groups.value = emptyList()
+        lastGroupsSummary = ""
+        _groupsSummaryFlow.value = ""
+    }
+
+    private fun publishStatusSnapshot(generation: Long, snapshot: TrafficSnapshot?, raw: StatusMessage?) {
+        synchronized(this) {
+            if (observerGeneration.get() != generation || !channelConnected.value || !dataVisible) return
+            lastStatus = raw
+            _statusFlow.value = snapshot
+        }
+    }
+
+    private fun publishConnectionRows(generation: Long, rows: List<ConnectionRow>) {
+        synchronized(this) {
+            if (observerGeneration.get() != generation || !channelConnected.value || !dataVisible) return
+            connections = rows
+            _connectionsFlow.value = rows
+        }
+    }
+
+    private fun updateGroupsLocked(snapshots: List<ConfigRepository.Group>) {
+        _groups.value = snapshots
+        val summary = snapshots.joinToString(" · ") { it.tag }
+        lastGroupsSummary = summary
+        _groupsSummaryFlow.value = summary
+    }
+
+    fun setDataVisible(value: Boolean) {
+        val changed = synchronized(this) {
+            if (dataVisible == value) false else {
+                dataVisible = value
+                observerGeneration.incrementAndGet()
+                clearObservationStateLocked()
+                true
+            }
+        }
+        if (changed) reconfigureObserver()
     }
 
     fun setLearningEnabled(value: Boolean) {
@@ -78,75 +353,97 @@ object CommandClientRuntime : CommandClientHandler {
     /** Serial attachment and generation checks make rapid hide/stop safe.
      * The action client is never replaced when observation demand changes. */
     private fun reconfigureObserver() {
-        val generation = observerGeneration.incrementAndGet()
-        val data = dataVisible
-        val learning = learningEnabled.get()
+        val generation: Long
+        val data: Boolean
+        val learning: Boolean
+        synchronized(observerConfigLock) {
+            generation = observerGeneration.incrementAndGet()
+            data = dataVisible
+            learning = learningEnabled.get()
+        }
+        val connector = observerConnector
         observerExecutor.execute {
             if (observerGeneration.get() != generation) return@execute
-            runCatching { observer?.disconnect() }
-            observer = null
-            if (!channelConnected.value || (!data && !learning)) return@execute
-            val options = CommandClientOptions()
-            if (data) options.addCommand(Libbox.CommandStatus)
-            options.addCommand(Libbox.CommandConnections)
-            if (learning) options.addCommand(Libbox.CommandLog)
-            // Native time.Duration is nanoseconds. Learning ignores byte
-            // updates; new/closed evidence is still delivered immediately.
-            options.statusInterval = if (data) 1_000_000_000L else 5_000_000_000L
-            val candidate = Libbox.newCommandClient(ObservationHandler(generation, data, learning), options)
-            observer = candidate
-            try { candidate.connect() }
-            catch (_: Exception) { retryObserver(generation) }
-            if (observerGeneration.get() != generation || !channelConnected.value) {
-                runCatching { candidate.disconnect() }
-                if (observer === candidate) observer = null
-            }
+            connector(generation, data, learning)
+        }
+    }
+
+    private fun connectNativeObserver(generation: Long, data: Boolean, learning: Boolean) {
+        runCatching { observer?.disconnect() }
+        observer = null
+        if (!channelConnected.value || (!data && !learning)) return
+        val options = CommandClientOptions()
+        if (data) options.addCommand(Libbox.CommandStatus)
+        options.addCommand(Libbox.CommandConnections)
+        if (learning) options.addCommand(Libbox.CommandLog)
+        // Native time.Duration is nanoseconds. Learning ignores byte
+        // updates; new/closed evidence is still delivered immediately.
+        options.statusInterval = if (data) 1_000_000_000L else 5_000_000_000L
+        val candidate = Libbox.newCommandClient(ObservationHandler(generation, data, learning), options)
+        observer = candidate
+        try { candidate.connect() }
+        catch (_: Exception) { retryObserver(generation) }
+        if (observerGeneration.get() != generation || !channelConnected.value) {
+            runCatching { candidate.disconnect() }
+            if (observer === candidate) observer = null
         }
     }
 
     private fun retryObserver(generation: Long) {
         synchronized(this) {
             if (observerGeneration.get() != generation) return
-            lastStatus = null
-            connectionList = null; connections = emptyList()
+            clearObservationStateLocked()
         }
         observerScope.launch {
-            kotlinx.coroutines.delay(2000)
+            delay(2000)
             if (observerGeneration.get() == generation && channelConnected.value) reconfigureObserver()
         }
     }
 
-    private class ObservationHandler(private val generation: Long, private val data: Boolean, private val learning: Boolean) : CommandClientHandler by CommandClientRuntime {
+    private class ObservationHandler(
+        private val generation: Long,
+        private val data: Boolean,
+        private val learning: Boolean,
+    ) : CommandClientHandler by CommandClientRuntime {
         private var firstLogs = true
-        private fun intake(action: () -> Unit) = synchronized(CommandClientRuntime) {
-            if (observerGeneration.get() == generation && channelConnected.value) action()
-        }
+
         override fun connected() {}
-        override fun disconnected(message: String?) { retryObserver(generation) }
-        override fun writeStatus(message: StatusMessage?) = intake { if (data) CommandClientRuntime.writeStatus(message) }
-        override fun writeConnectionEvents(events: ConnectionEvents?) = intake {
-            if (events != null) {
-                if (learning) com.pidal.sakamoto.runtime.ExperimentRuntime.connection(events)
-                if (data) CommandClientRuntime.writeConnectionEvents(events)
+
+        override fun disconnected(message: String?) {
+            retryObserver(generation)
+        }
+
+        override fun writeStatus(message: StatusMessage?) {
+            if (!data) return
+            if (observerGeneration.get() != generation || !channelConnected.value) return
+            val snapshot = message?.let {
+                TrafficSnapshot(it.connectionsIn, it.connectionsOut, it.uplink, it.downlink)
+            }
+            publishStatusSnapshot(generation, snapshot, message)
+        }
+
+        override fun writeConnectionEvents(events: ConnectionEvents?) {
+            if (events == null) return
+            if (observerGeneration.get() != generation || !channelConnected.value) return
+            intakeChannel.trySend(IntakeEvent.Connections(generation, data, learning, LibboxConnectionBatch(events)))
+        }
+
+        override fun writeLogs(messageList: LogIterator?) {
+            if (observerGeneration.get() != generation || !channelConnected.value) return
+            if (firstLogs) {
+                firstLogs = false
+                return
+            }
+            if (!learning || messageList == null) return
+            val messages = mutableListOf<String>()
+            while (messageList.hasNext()) {
+                messages.add(messageList.next().message)
+            }
+            if (messages.isNotEmpty()) {
+                intakeChannel.trySend(IntakeEvent.Logs(generation, messages))
             }
         }
-        override fun writeLogs(messageList: LogIterator?) = intake {
-            if (firstLogs) { firstLogs = false }
-            else if (learning) CommandClientRuntime.writeLogs(messageList)
-        }
     }
-
-    private val _channelConnected = kotlinx.coroutines.flow.MutableStateFlow(false)
-    val channelConnected: kotlinx.coroutines.flow.StateFlow<Boolean> = _channelConnected
-
-    /** Latest status message for the Data page (atomic ref, UI reads copy). */
-    @Volatile
-    var lastStatus: StatusMessage? = null
-        private set
-
-    @Volatile
-    var lastGroupsSummary: String = ""
-        private set
 
     fun start() {
         val candidate: CommandClient
@@ -176,14 +473,15 @@ object CommandClientRuntime : CommandClientHandler {
     fun stop() {
         val current = synchronized(this) {
             actionGeneration.incrementAndGet()
+            observerGeneration.incrementAndGet()
             _channelConnected.value = false
-            lastStatus = null; connectionList = null; connections = emptyList()
-            _groups.value = emptyList(); lastGroupsSummary = ""
+            clearAllUiStateLocked()
             val old = client
             client = null
             stopTailscaleSubscription()
             old
         }
+        synchronized(directTrackerLock) { directConnectionTracker = null }
         reconfigureObserver()
         runCatching { current?.disconnect() }
     }
@@ -221,7 +519,7 @@ object CommandClientRuntime : CommandClientHandler {
     }
 
     /** Ask the running core to reload with the current staged config. */
-    fun reloadService(expected: com.pidal.sakamoto.runtime.ConfigRepository.StagedConfig? = null): Boolean {
+    fun reloadService(expected: ConfigRepository.StagedConfig? = null): Boolean {
         return try {
             if (expected != null) com.pidal.sakamoto.bg.TunnelBoxService.applySaved(expected)
             else (client ?: error("Connect the tunnel before applying configuration")).serviceReload()
@@ -240,13 +538,16 @@ object CommandClientRuntime : CommandClientHandler {
 
     private var tailscaleSubscription: TailscaleStatusSubscription? = null
     private val pingGeneration = java.util.concurrent.atomic.AtomicLong()
-    private var pingJob: kotlinx.coroutines.Job? = null
-    private val pingScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO)
+    private val pingLock = Any()
+    private var pingJob: Job? = null
+    private val pingScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     fun cancelTailscalePing() {
-        pingGeneration.incrementAndGet()
-        pingJob?.cancel()
-        pingJob = null
+        val previous = synchronized(pingLock) {
+            pingGeneration.incrementAndGet()
+            pingJob.also { pingJob = null }
+        }
+        previous?.cancel()
     }
 
     /** Subscribe to the tailnet status stream (one live subscription). */
@@ -296,31 +597,80 @@ object CommandClientRuntime : CommandClientHandler {
             TailscaleRuntime.setNotice("command channel not connected")
             return
         }
-        cancelTailscalePing()
-        val generation = pingGeneration.get()
-        pingJob = pingScope.launch {
-            val handler = object : TailscalePingHandler {
-                private fun record(outcome: com.pidal.sakamoto.runtime.TailscalePingOutcome) {
-                    if (pingGeneration.get() == generation && channelConnected.value) {
-                        TailscaleRuntime.appendPing(outcome, "$endpointTag / $peerIP")
+        val pingClient = object : PingClient {
+            override fun startPing(
+                endpointTag: String,
+                peerIP: String,
+                callbacks: TailscalePingCallbacks,
+            ): PingSessionHandle {
+                val handler = object : TailscalePingHandler {
+                    override fun onPingResult(result: TailscalePingResult?) {
+                        if (result != null) callbacks.onPingResult(TailscaleBinding.mapPing(result))
+                    }
+
+                    override fun onError(message: String?) {
+                        callbacks.onError(message)
                     }
                 }
-                override fun onPingResult(result: TailscalePingResult?) {
-                    if (result != null) record(TailscaleBinding.mapPing(result))
-                }
-                override fun onError(message: String?) {
-                    record(com.pidal.sakamoto.runtime.TailscalePingOutcome(0.0, false, "", "", "", message ?: "ping error"))
-                }
-            }
-            try {
                 val session = current.startTailscalePing(endpointTag, peerIP, handler)
-                try { kotlinx.coroutines.delay(5000) } finally { runCatching { session.close() } }
-            } catch (error: kotlinx.coroutines.CancellationException) {
-                throw error
-            } catch (error: Exception) {
-                handler.onError(error.message ?: "start failed")
+                return object : PingSessionHandle {
+                    override fun close() {
+                        session.close()
+                    }
+                }
             }
         }
+        startTailscalePingWithClient(pingClient, endpointTag, peerIP)
+    }
+
+    internal fun startTailscalePingWithClient(
+        pingClient: PingClient,
+        endpointTag: String,
+        peerIP: String,
+        timeoutMillis: Long = 5000L,
+    ): Job {
+        val job = synchronized(pingLock) {
+            val previous = pingJob
+            val nextGeneration = pingGeneration.incrementAndGet()
+            val launched = pingScope.launch(start = CoroutineStart.LAZY) {
+                val done = CompletableDeferred<Unit>()
+                val callbacks = object : TailscalePingCallbacks {
+                    private fun record(outcome: TailscalePingOutcome) {
+                        if (pingGeneration.get() == nextGeneration && channelConnected.value) {
+                            TailscaleRuntime.appendPing(outcome, "$endpointTag / $peerIP")
+                        }
+                    }
+
+                    override fun onPingResult(outcome: TailscalePingOutcome) {
+                        record(outcome)
+                        done.complete(Unit)
+                    }
+
+                    override fun onError(message: String?) {
+                        record(TailscalePingOutcome(0.0, false, "", "", "", message ?: "ping error"))
+                        done.complete(Unit)
+                    }
+                }
+                try {
+                    if (pingGeneration.get() != nextGeneration || !channelConnected.value) return@launch
+                    val session = pingClient.startPing(endpointTag, peerIP, callbacks)
+                    try {
+                        withTimeoutOrNull(timeoutMillis) { done.await() }
+                    } finally {
+                        runCatching { session.close() }
+                    }
+                } catch (error: kotlinx.coroutines.CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    callbacks.onError(error.message ?: "start failed")
+                }
+            }
+            pingJob = launched
+            previous?.cancel()
+            launched
+        }
+        job.start()
+        return job
     }
 
     private val tailscaleStatusHandler = object : TailscaleStatusHandler {
@@ -342,15 +692,16 @@ object CommandClientRuntime : CommandClientHandler {
     }
 
     override fun disconnected(message: String?) {
-        _channelConnected.value = false
-        lastStatus = null
+        synchronized(this) {
+            observerGeneration.incrementAndGet()
+            _channelConnected.value = false
+            // Service gone: the tunnel service owns the service-state vocabulary;
+            // nothing to fold here beyond clearing group-derived UI state.
+            clearAllUiStateLocked()
+            stopTailscaleSubscription()
+        }
+        synchronized(directTrackerLock) { directConnectionTracker = null }
         reconfigureObserver()
-        // Service gone: the tunnel service owns the service-state vocabulary;
-        // nothing to fold here beyond clearing group-derived UI state.
-        lastGroupsSummary = ""
-        _groups.value = emptyList()
-        synchronized(this) { connectionList = null; connections = emptyList() }
-        stopTailscaleSubscription()
     }
 
     override fun setDefaultLogLevel(level: Int) {
@@ -361,35 +712,37 @@ object CommandClientRuntime : CommandClientHandler {
 
     override fun writeLogs(messageList: LogIterator?) {
         if (messageList == null) return
-        while (messageList.hasNext()) com.pidal.sakamoto.runtime.ExperimentRuntime.log(messageList.next().message)
+        while (messageList.hasNext()) logObserver(messageList.next().message)
     }
 
     override fun writeStatus(message: StatusMessage?) {
-        lastStatus = message
+        val snapshot = message?.let {
+            TrafficSnapshot(it.connectionsIn, it.connectionsOut, it.uplink, it.downlink)
+        }
+        synchronized(this) {
+            lastStatus = message
+            _statusFlow.value = snapshot
+        }
     }
-
-    private val _groups = kotlinx.coroutines.flow.MutableStateFlow<List<com.pidal.sakamoto.runtime.ConfigRepository.Group>>(emptyList())
-    val groups: kotlinx.coroutines.flow.StateFlow<List<com.pidal.sakamoto.runtime.ConfigRepository.Group>> = _groups
 
     override fun writeGroups(message: OutboundGroupIterator?) = writeGroupSnapshot(message, actionGeneration.get())
 
     private fun writeGroupSnapshot(message: OutboundGroupIterator?, generation: Long) {
         if (message == null) return
-        val snapshots = mutableListOf<com.pidal.sakamoto.runtime.ConfigRepository.Group>()
+        val snapshots = mutableListOf<ConfigRepository.Group>()
         while (message.hasNext()) {
             val group = message.next()
-            val items = mutableListOf<com.pidal.sakamoto.runtime.ConfigRepository.GroupItem>()
+            val items = mutableListOf<ConfigRepository.GroupItem>()
             val iterator = group.items
             while (iterator.hasNext()) {
                 val item = iterator.next()
-                items.add(com.pidal.sakamoto.runtime.ConfigRepository.GroupItem(item.tag, item.type, item.urlTestDelay, item.urlTestTime))
+                items.add(ConfigRepository.GroupItem(item.tag, item.type, item.urlTestDelay, item.urlTestTime))
             }
-            snapshots.add(com.pidal.sakamoto.runtime.ConfigRepository.Group(group.tag, group.type, group.selectable, group.selected, items))
+            snapshots.add(ConfigRepository.Group(group.tag, group.type, group.selectable, group.selected, items))
         }
         synchronized(this) {
             if (actionGeneration.get() != generation || client == null) return
-            _groups.value = snapshots
-            lastGroupsSummary = snapshots.joinToString(" · ") { it.tag }
+            updateGroupsLocked(snapshots)
             // The primary group is stable; later selectors must not overwrite
             // the Home selected value merely because they arrived last.
             val primary = snapshots.firstOrNull { it.selectable }
@@ -422,24 +775,17 @@ object CommandClientRuntime : CommandClientHandler {
         }
     }
 
-    data class ConnectionRow(val id: String, val name: String, val source: String, val destination: String, val outbound: String, val rule: String, val closed: Boolean)
-
-    @Volatile var connections: List<ConnectionRow> = emptyList()
-        private set
-    private var connectionList: io.nekohasekai.libbox.Connections? = null
-
-    @Synchronized override fun writeConnectionEvents(events: ConnectionEvents?) {
+    override fun writeConnectionEvents(events: ConnectionEvents?) {
         if (events == null) return
-        val list = connectionList ?: Libbox.newConnections().also { connectionList = it }
-        list.applyEvents(events)
-        list.sortByDate()
-        val iterator = list.iterator()
-        val rows = mutableListOf<ConnectionRow>()
-        while (iterator.hasNext() && rows.size < 100) {
-            val connection = iterator.next()
-            rows.add(ConnectionRow(connection.id, connection.domain.ifEmpty { connection.destination }, connection.source, connection.destination, connection.outbound, connection.rule, connection.closedAt != 0L))
+        val rows = synchronized(directTrackerLock) {
+            val tracker = directConnectionTracker ?: trackerFactory().also { directConnectionTracker = it }
+            tracker.apply(LibboxConnectionBatch(events))
+            tracker.snapshotRows(100)
         }
-        connections = rows
+        synchronized(this) {
+            connections = rows
+            _connectionsFlow.value = rows
+        }
     }
 
     fun closeConnection(id: String): Boolean {
@@ -451,5 +797,53 @@ object CommandClientRuntime : CommandClientHandler {
             MobilecoreRuntime.setNotice("close connection: ${error.message}")
             false
         }
+    }
+
+    // --- Testing helpers (JVM unit tests without JNI libbox) --------------
+
+    internal fun resetForTesting() {
+        cancelTailscalePing()
+        synchronized(this) {
+            actionGeneration.incrementAndGet()
+            observerGeneration.incrementAndGet()
+            client = null
+            dataVisible = false
+            learningEnabled.set(false)
+            _channelConnected.value = false
+            clearAllUiStateLocked()
+        }
+        synchronized(directTrackerLock) { directConnectionTracker = null }
+        trackerFactory = { LibboxConnectionTracker() }
+        connectionCoalesceMillis = 200L
+        logObserver = com.pidal.sakamoto.runtime.ExperimentRuntime::log
+        observerConnector = ::connectNativeObserver
+    }
+
+    internal fun setConnectedForTesting(connected: Boolean) {
+        synchronized(this) {
+            observerGeneration.incrementAndGet()
+            _channelConnected.value = connected
+            if (!connected) clearAllUiStateLocked()
+        }
+    }
+
+    internal fun publishStatusSnapshotForTesting(snapshot: TrafficSnapshot?) {
+        publishStatusSnapshot(observerGeneration.get(), snapshot, null)
+    }
+
+    internal fun publishGroupsForTesting(groups: List<ConfigRepository.Group>) {
+        synchronized(this) { updateGroupsLocked(groups) }
+    }
+
+    internal fun enqueueConnectionBatchForTesting(data: Boolean, learning: Boolean, batch: ConnectionBatch) {
+        val gen = observerGeneration.get()
+        if (!channelConnected.value) return
+        intakeChannel.trySend(IntakeEvent.Connections(gen, data, learning, batch))
+    }
+
+    internal fun enqueueLogsForTesting(messages: List<String>) {
+        val gen = observerGeneration.get()
+        if (!channelConnected.value) return
+        intakeChannel.trySend(IntakeEvent.Logs(gen, messages))
     }
 }

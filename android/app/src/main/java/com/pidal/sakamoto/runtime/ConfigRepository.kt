@@ -267,6 +267,18 @@ object ConfigRepository {
         return AutoCloseable { synchronized(this) { sourceReaders.remove(cancel) } }
     }
 
+    private fun replaceFile(tmp: File, target: File) {
+        try {
+            android.system.Os.rename(tmp.path, target.path)
+        } catch (stub: RuntimeException) {
+            if (stub.message?.contains("not mocked", ignoreCase = true) != true && stub.message != "Stub!") throw stub
+        }
+        if (tmp.exists()) {
+            // In JVM unit tests with isReturnDefaultValues=true, Os.rename is a no-op stub.
+            check(tmp.renameTo(target)) { "Unable to replace ${target.name}" }
+        }
+    }
+
     @Synchronized internal fun publish(context: Context, state: JSONObject, beforeCommit: () -> Unit = {}) {
         val tmp = File.createTempFile("profile-", ".tmp", context.filesDir)
         try {
@@ -276,7 +288,7 @@ object ConfigRepository {
             }
             beforeCommit()
             sourceReaders.forEach { it() }
-            android.system.Os.rename(tmp.path, file(context).path)
+            replaceFile(tmp, file(context))
             cachedManifest = null
         } finally {
             tmp.delete()
@@ -346,6 +358,11 @@ object ConfigRepository {
         }
         save(context, current.copy(generatedContent = content, automaticGroups = groups, deviceGroupExclusions = exclusions), current)
         MobilecoreRuntime.configEvent("modified")
+    }
+
+    fun saveGroupSelection(context: Context, groupTag: String, member: String, expected: StagedConfig = load(context)) {
+        val updated = ConfigEdits.groupDefault(expected.generatedContent, groupTag, member)
+        saveGeneratedEdit(context, updated, expected = expected)
     }
 
     fun saveGeneratedEdit(context: Context, content: String, hostMetadata: String? = null, expected: StagedConfig, learnedDomains: List<String>? = expected.learnedDomains) {
@@ -537,6 +554,90 @@ object ConfigRepository {
         MobilecoreRuntime.configEvent("modified")
     }
 
+    private fun revisionsRoot(context: Context): File = File(context.filesDir, "package-revisions")
+
+    private fun revisionIdForPath(revisionsDir: File, candidate: File): String? {
+        val rootPath = revisionsDir.canonicalFile.path.trimEnd(File.separatorChar) + File.separatorChar
+        val targetPath = candidate.canonicalFile.path
+        if (!targetPath.startsWith(rootPath)) return null
+        return targetPath.removePrefix(rootPath).substringBefore(File.separatorChar).takeIf { it.isNotEmpty() }
+    }
+
+    private fun referencedRuleRevisions(context: Context, generatedContent: String): Set<String> {
+        if (generatedContent.isBlank()) return emptySet()
+        val revisionsDir = revisionsRoot(context)
+        val sets = runCatching { JSONObject(generatedContent).optJSONObject("route")?.optJSONArray("rule_set") }.getOrNull()
+            ?: return emptySet()
+        val referenced = mutableSetOf<String>()
+        for (index in 0 until sets.length()) {
+            val raw = sets.optJSONObject(index)?.optString("path").orEmpty().trim()
+            if (raw.isEmpty()) continue
+            val pathFile = File(raw).let { if (it.isAbsolute) it else File(context.filesDir, raw) }
+            revisionIdForPath(revisionsDir, pathFile)?.let { referenced.add(it) }
+        }
+        return referenced
+    }
+
+    private fun pointerReferencedRevisions(context: Context): Set<String> {
+        val filesDir = context.filesDir
+        val revisionsDir = revisionsRoot(context)
+        val referenced = mutableSetOf<String>()
+        for (name in listOf("active-package.txt", "rollback-package.txt", "pending-package.txt")) {
+            val pointer = File(filesDir, name)
+            if (!pointer.isFile) continue
+            val raw = runCatching { pointer.readText().trim() }.getOrNull().orEmpty()
+            if (raw.isEmpty()) continue
+            if (raw.indexOf('/') < 0 && raw.indexOf('\\') < 0) {
+                referenced.add(raw)
+            } else {
+                val resolved = File(raw).let { if (it.isAbsolute) it else File(filesDir, raw) }
+                revisionIdForPath(revisionsDir, resolved)?.let { referenced.add(it) }
+            }
+        }
+        return referenced
+    }
+
+    fun compiledRuleFiles(context: Context, staged: StagedConfig = load(context)): List<File> {
+        val files = linkedMapOf<String, File>()
+        if (staged.generatedContent.isNotBlank()) {
+            val sets = runCatching { JSONObject(staged.generatedContent).optJSONObject("route")?.optJSONArray("rule_set") }.getOrNull()
+            if (sets != null) {
+                for (index in 0 until sets.length()) {
+                    val raw = sets.optJSONObject(index)?.optString("path").orEmpty().trim()
+                    if (raw.isEmpty()) continue
+                    val candidate = File(raw).let {
+                        if (it.isAbsolute) it else File(packageDirectory(context, staged.packageRevision), raw)
+                    }
+                    if (candidate.isFile && candidate.extension == "srs") {
+                        files.putIfAbsent(candidate.canonicalPath, candidate)
+                    }
+                }
+            }
+        }
+        if (files.isNotEmpty()) return files.values.sortedBy { it.name }
+        for (revision in listOf(staged.packageRevision, staged.confirmedRevision).distinct()) {
+            val dir = File(packageDirectory(context, revision), "rules")
+            val entries = dir.listFiles()?.filter { it.isFile && it.extension == "srs" }.orEmpty()
+            if (entries.isNotEmpty()) return entries.sortedBy { it.name }
+        }
+        return emptyList()
+    }
+
+    @Synchronized fun prunePackageRevisions(context: Context, current: StagedConfig = load(context)) {
+        val revisionsDir = revisionsRoot(context)
+        val entries = revisionsDir.listFiles() ?: return
+        val keep = mutableSetOf<String>()
+        if (current.packageRevision.isNotEmpty()) keep.add(current.packageRevision)
+        if (current.confirmedRevision.isNotEmpty()) keep.add(current.confirmedRevision)
+        keep.addAll(referencedRuleRevisions(context, current.generatedContent))
+        keep.addAll(pointerReferencedRevisions(context))
+        for (entry in entries) {
+            if (entry.name !in keep) {
+                entry.deleteRecursively()
+            }
+        }
+    }
+
     @Synchronized internal fun saveSourceRevision(context: Context, expected: StagedConfig, candidate: StagedConfig,
         sources: Map<String, String>, beforeCommit: () -> Unit = {}, archiveRecovery: Boolean = false) {
         check(load(context) == expected) { "Sources changed during save" }
@@ -546,10 +647,10 @@ object ConfigRepository {
         check(next.mkdirs()) { "Unable to stage source edit" }
         var committed = false
         try {
-            for (name in listOf("imports", "rules")) {
-                val from = File(previous, name)
-                if (from.exists()) check(from.copyRecursively(File(next, name)))
-            }
+            // Source-only edits do not modify compiled .srs rules; copy only imports/ and keep
+            // existing rule_set paths pointing at their retained rules/ directory.
+            val importsFrom = File(previous, "imports")
+            if (importsFrom.exists()) check(importsFrom.copyRecursively(File(next, "imports")))
             val root = File(next.canonicalFile, "imports/local")
             if (archiveRecovery) {
                 val recovery = File(root, "nodes-before-sync.txt")
@@ -564,18 +665,10 @@ object ConfigRepository {
                 target.parentFile?.mkdirs()
                 target.writeText(content)
             }
-            val config = candidate.generatedContent.takeIf { it.isNotBlank() }?.let(::JSONObject)
-            val sets = config?.optJSONObject("route")?.optJSONArray("rule_set")
-            if (sets != null) for (index in 0 until sets.length()) {
-                val row = sets.getJSONObject(index)
-                val path = row.optString("path")
-                val prefix = File(previous, "rules").absolutePath + File.separator
-                if (path.startsWith(prefix)) row.put("path", File(next, "rules/" + path.removePrefix(prefix)).absolutePath)
-            }
-            save(context, candidate.copy(packageRevision = id, generatedContent = config?.toString().orEmpty()), expected, beforeCommit)
+            save(context, candidate.copy(packageRevision = id), expected, beforeCommit)
             committed = true
         } finally { if (!committed) next.deleteRecursively() }
-        if (expected.packageRevision.isNotEmpty() && expected.packageRevision != expected.confirmedRevision) previous.deleteRecursively()
+        prunePackageRevisions(context)
     }
 
     fun sourceFiles(context: Context): List<File> {

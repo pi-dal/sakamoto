@@ -156,6 +156,7 @@ object TunnelPackage {
             for (old in setOf(current.packageRevision, current.confirmedRevision).filter(String::isNotEmpty)) {
                 ConfigRepository.packageDirectory(context, old).deleteRecursively()
             }
+            ConfigRepository.prunePackageRevisions(context)
         } finally { if (!published) staging.deleteRecursively() }
     }
 }

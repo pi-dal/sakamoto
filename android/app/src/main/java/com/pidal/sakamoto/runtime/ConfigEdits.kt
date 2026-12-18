@@ -69,16 +69,17 @@ object ConfigEdits {
         return root.toString()
     }
 
-    fun groupDefault(content: String, groupTag: String, member: String): String {
-        val root = JSONObject(content)
-        val outbounds = root.getJSONArray("outbounds")
-        val group = (0 until outbounds.length()).map { outbounds.getJSONObject(it) }.first { it.optString("tag") == groupTag }
-        require(group.optString("type") == "selector") { "Automatic groups choose by latency" }
-        val members = group.getJSONArray("outbounds")
-        require((0 until members.length()).any { members.getString(it) == member }) { "Node is not a member of this group" }
-        group.put("default", member)
-        return root.toString()
+    internal interface GroupSelectionBridge {
+        fun applyGroupSelectionJSON(configJSON: String, groupTag: String, selectedTag: String): String
     }
+
+    internal var groupSelectionBridge: GroupSelectionBridge = object : GroupSelectionBridge {
+        override fun applyGroupSelectionJSON(configJSON: String, groupTag: String, selectedTag: String): String =
+            io.nekohasekai.mobilecore.Mobilecore.applyGroupSelectionJSON(configJSON, groupTag, selectedTag)
+    }
+
+    fun groupDefault(content: String, groupTag: String, member: String): String =
+        groupSelectionBridge.applyGroupSelectionJSON(content, groupTag, member)
 
     fun routeRule(content: String, index: Int, rule: JSONObject?): String {
         val root = JSONObject(content)

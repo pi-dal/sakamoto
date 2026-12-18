@@ -131,9 +131,9 @@ class SourceFilesFragment : androidx.fragment.app.Fragment() {
             }
         }
         if (files.isEmpty()) page.row(group, getString(R.string.source_no_files))
-        val rules = File(ConfigRepository.packageDirectory(requireContext(), staged.packageRevision), "rules").listFiles()?.filter { it.extension == "srs" }.orEmpty()
+        val rules = ConfigRepository.compiledRuleFiles(requireContext(), staged)
         val compiled = page.section(getString(R.string.source_compiled_rules))
-        for (file in rules.sortedBy { it.name }) page.row(compiled, file.name, getString(R.string.source_file_size, file.length()), R.drawable.ic_route)
+        for (file in rules) page.row(compiled, file.name, getString(R.string.source_file_size, file.length()), R.drawable.ic_route)
         container.removeAllViews()
         container.addView(page.root)
     }
