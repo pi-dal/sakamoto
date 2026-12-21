@@ -23,7 +23,7 @@ import (
 	"github.com/pi-dal/sakamoto/internal/watch"
 )
 
-const version = "0.2.34"
+const version = "0.2.35"
 
 const usage = `sakamoto — a macOS sing-box controller inspired by Shadowrocket
 

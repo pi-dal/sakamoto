@@ -1,3 +1,15 @@
+# Desktop 0.2.35
+
+This release fixes Tailscale peer connectivity and MagicDNS resolution on macOS
+when running alongside Sakamoto's TUN, local mixed proxy, and protected DNS:
+
+- Detects the active Tailscale tunnel interface dynamically from `tailscale status --json` and live system interfaces instead of relying on generic `direct` routing under `auto_detect_interface: true`.
+- Adds a dedicated `direct-tailscale` outbound bound to the Tailscale interface with `domain_resolver: "ts-dns"`, preventing `*.ts.net` lookups over the mixed proxy from bypassing `dns.rules` through the default resolver.
+- Routes `100.64.0.0/10`, `fd7a:115c:a1e0::/48`, and `.ts.net` via high-priority split route rules ahead of `ip_is_private` and `clash_mode` (`Global`/`Direct`), while keeping `route.auto_detect_interface: true`.
+- Binds `ts-dns` (`100.100.100.100`) directly to the Tailscale interface without a UDP detour, preserving `DNSGuard` and supervisor startup validation.
+
+Existing configurations require regeneration and one reconnect after upgrading so the updated `direct-tailscale` outbound and `ts-dns` binding take effect.
+
 # Desktop 0.2.34
 
 This release reduces runtime I/O, IPC overhead and binary size across the
