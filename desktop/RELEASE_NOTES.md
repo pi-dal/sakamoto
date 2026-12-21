@@ -1,3 +1,12 @@
+# Desktop 0.2.36
+
+This maintenance release keeps macOS host Tailscale interface binding out of
+mobile export packages:
+
+- Skips macOS host Tailscale detection (`direct-tailscale`, `ts-dns`, `bind_interface`, and desktop TUN exclusions) whenever `MobileProvider` generation runs (including `tools/main.go -mobile-export` / `sync-host.py`), preventing host `utun` bindings from leaking into iOS/Android configurations that run an embedded `endpoints[].type == "tailscale"` client.
+
+Desktop and macOS CLI Tailscale routing behavior from 0.2.35 is unchanged.
+
 # Desktop 0.2.35
 
 This release fixes Tailscale peer connectivity and MagicDNS resolution on macOS
