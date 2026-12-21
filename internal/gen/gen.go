@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -18,6 +19,13 @@ import (
 	"github.com/pi-dal/sakamoto/internal/config"
 	"github.com/pi-dal/sakamoto/internal/experiment"
 	"github.com/pi-dal/sakamoto/pkg/regionaldns"
+)
+
+const tailscaleOutboundTag = "direct-tailscale"
+
+var (
+	tailscaleIPv4Prefix = netip.MustParsePrefix("100.64.0.0/10")
+	tailscaleIPv6Prefix = netip.MustParsePrefix("fd7a:115c:a1e0::/48")
 )
 
 // ---------------- Main generation pipeline ----------------
@@ -44,6 +52,7 @@ type Options struct {
 	LookupProxyIPs    func(context.Context, string) ([]netip.Addr, error) // injectable bounded DNS lookup
 	GeneratedConfig   *map[string]any                                     // optional output: final in-memory config map before JSON encoding
 	SkipConfigWrite   bool                                                // skip final JSON marshal and config.json disk write
+	detectTailscale   func() tailscaleInfo                                // test hook; nil uses detectTailscale()
 }
 
 // Run executes configuration generation, sending diagnostics to stdout unless
@@ -68,7 +77,7 @@ func RunWithReport(o Options, report io.Writer) error {
 	if err != nil {
 		return err
 	}
-	tsCh := startTailscaleDetect(cfg.TailscaleOptimize)
+	tsCh := startTailscaleDetect(cfg.TailscaleOptimize, o.detectTailscale)
 
 	p, err := loadAndPrepareConf(o.ConfPath, cfg, out, hc, rep)
 	if err != nil {
@@ -79,7 +88,7 @@ func RunWithReport(o Options, report io.Writer) error {
 	if err != nil {
 		return err
 	}
-	outbounds, nodes, exitTag, mainMembers, err := buildOutbounds(o, cfg, hc, rep)
+	outbounds, nodes, exitTag, mainMembers, err := buildOutbounds(o, cfg, hc, ts, rep)
 	if err != nil {
 		return err
 	}
@@ -92,7 +101,7 @@ func RunWithReport(o Options, report io.Writer) error {
 	if err != nil {
 		return err
 	}
-	routeRules := buildRouteRules(p, cfg, buckets, exitTag)
+	routeRules := buildRouteRules(p, cfg, buckets, exitTag, ts)
 	inbounds, routeRules, err := buildInbounds(o, cfg, p, ts, routeRules)
 	if err != nil {
 		return err
@@ -175,12 +184,15 @@ func prepareHTTPClient(o Options, cfg *config.Config) (*http.Client, regionaldns
 	return &client, regional, nil
 }
 
-func startTailscaleDetect(enabled bool) <-chan tailscaleInfo {
+func startTailscaleDetect(enabled bool, detector func() tailscaleInfo) <-chan tailscaleInfo {
 	if !enabled {
 		return nil
 	}
+	if detector == nil {
+		detector = detectTailscale
+	}
 	ch := make(chan tailscaleInfo, 1)
-	go func() { ch <- detectTailscale() }()
+	go func() { ch <- detector() }()
 	return ch
 }
 
@@ -259,17 +271,27 @@ func buildAndValidateDNS(p *parsedConf, cfg *config.Config, nodes, outbounds []m
 	return dns, nil
 }
 
-func buildRouteRules(p *parsedConf, cfg *config.Config, rs ruleSetBuckets, exitTag string) []map[string]any {
+func buildRouteRules(p *parsedConf, cfg *config.Config, rs ruleSetBuckets, exitTag string, ts tailscaleInfo) []map[string]any {
 	routeRules := []map[string]any{
 		{"action": "sniff"},
 		{"protocol": "dns", "action": "hijack-dns"}, // Globally hijack DNS traffic routed through sing-box.
 		{"rule_set": rs.rejectSets, "action": "reject"},
-		{"ip_is_private": true, "action": "route", "outbound": "direct"},
+	}
+	if ts.Present {
+		// Keep Tailscale overlay traffic ahead of ip_is_private (which matches
+		// fd7a:115c:a1e0::/48 as ULA) and clash_mode Global/Direct overrides.
+		routeRules = append(routeRules,
+			map[string]any{"ip_cidr": []string{"100.64.0.0/10", "fd7a:115c:a1e0::/48"}, "action": "route", "outbound": tailscaleOutboundTag},
+			map[string]any{"domain_suffix": []string{".ts.net"}, "action": "route", "outbound": tailscaleOutboundTag},
+		)
+	}
+	routeRules = append(routeRules,
+		map[string]any{"ip_is_private": true, "action": "route", "outbound": "direct"},
 		// Global and Direct take precedence over the ordinary split-routing
 		// buckets; private routes and reject/security rules above remain active.
-		{"clash_mode": "Global", "action": "route", "outbound": exitTag},
-		{"clash_mode": "Direct", "action": "route", "outbound": "direct"},
-	}
+		map[string]any{"clash_mode": "Global", "action": "route", "outbound": exitTag},
+		map[string]any{"clash_mode": "Direct", "action": "route", "outbound": "direct"},
+	)
 	routeRules = append(routeRules, orderedRoutes(p.prefix, exitTag)...)
 	if len(rs.geoProxy) > 0 {
 		routeRules = append(routeRules, map[string]any{"rule_set": rs.geoProxy, "action": "route", "outbound": exitTag})
@@ -461,10 +483,118 @@ func finalizeConfigOutput(o Options, cfg *config.Config, out, cfgPath string, cf
 	return os.WriteFile(cfgPath, b, 0o600)
 }
 
-// detectTailscale checks local installation, runtime state, and MagicDNS suffix.
+// detectTailscale checks local installation, runtime state, MagicDNS suffix,
+// and active tunnel interface.
 type tailscaleInfo struct {
 	Present        bool
 	MagicDNSSuffix string
+	Interface      string
+}
+
+type netInterfaceSnapshot struct {
+	Name  string
+	Flags net.Flags
+	Addrs []netip.Prefix
+}
+
+func snapshotNetInterfaces() []netInterfaceSnapshot {
+	ifs, err := net.Interfaces()
+	if err != nil {
+		return nil
+	}
+	snaps := make([]netInterfaceSnapshot, 0, len(ifs))
+	for _, iface := range ifs {
+		rawAddrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		var prefixes []netip.Prefix
+		for _, raw := range rawAddrs {
+			switch v := raw.(type) {
+			case *net.IPNet:
+				if addr, ok := netip.AddrFromSlice(v.IP); ok {
+					ones, bits := v.Mask.Size()
+					if bits > 0 {
+						addr = addr.Unmap()
+						if addr.Is4() && bits == 128 {
+							ones -= 96
+						}
+						if p := netip.PrefixFrom(addr, ones); p.IsValid() {
+							prefixes = append(prefixes, p)
+						}
+					}
+				}
+			case *net.IPAddr:
+				if addr, ok := netip.AddrFromSlice(v.IP); ok {
+					addr = addr.Unmap()
+					prefixes = append(prefixes, netip.PrefixFrom(addr, addr.BitLen()))
+				}
+			}
+		}
+		snaps = append(snaps, netInterfaceSnapshot{
+			Name:  iface.Name,
+			Flags: iface.Flags,
+			Addrs: prefixes,
+		})
+	}
+	return snaps
+}
+
+func isTunnelInterface(iface netInterfaceSnapshot) bool {
+	if iface.Flags&net.FlagPointToPoint != 0 {
+		return true
+	}
+	lower := strings.ToLower(iface.Name)
+	return strings.HasPrefix(lower, "utun") || strings.HasPrefix(lower, "tailscale")
+}
+
+func findTailscaleInterface(ifaces []netInterfaceSnapshot, tailscaleIPs []netip.Addr, allowCGNATFallback bool) string {
+	active := make([]netInterfaceSnapshot, 0, len(ifaces))
+	for _, iface := range ifaces {
+		if iface.Name == "" || iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		active = append(active, iface)
+	}
+	// 1. Exact match against IPs reported by `tailscale status --json`.
+	if len(tailscaleIPs) > 0 {
+		want := make(map[netip.Addr]bool, len(tailscaleIPs))
+		for _, ip := range tailscaleIPs {
+			if ip.IsValid() {
+				want[ip.Unmap()] = true
+			}
+		}
+		for _, iface := range active {
+			for _, p := range iface.Addrs {
+				if want[p.Addr().Unmap()] {
+					return iface.Name
+				}
+			}
+		}
+	}
+	// 2. Tailscale's unique ULA prefix fd7a:115c:a1e0::/48 avoids CGNAT collisions.
+	for _, iface := range active {
+		for _, p := range iface.Addrs {
+			if tailscaleIPv6Prefix.Contains(p.Addr().Unmap()) {
+				return iface.Name
+			}
+		}
+	}
+	// 3. Fallback to 100.64.0.0/10 only on tunnel interfaces when Tailscale is
+	// known to be installed, avoiding ISP CGNAT on physical NICs like en0.
+	if allowCGNATFallback {
+		for _, iface := range active {
+			if !isTunnelInterface(iface) {
+				continue
+			}
+			for _, p := range iface.Addrs {
+				if tailscaleIPv4Prefix.Contains(p.Addr().Unmap()) {
+					return iface.Name
+				}
+			}
+		}
+	}
+	return ""
 }
 
 func detectTailscale() tailscaleInfo {
@@ -477,20 +607,43 @@ func detectTailscale() tailscaleInfo {
 		}
 	}
 	ts.Present = errApp == nil || cli != ""
+	var tsIPs []netip.Addr
+	stopped := false
 	if cli != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		if out, err := exec.CommandContext(ctx, cli, "status", "--json").Output(); err == nil {
 			var st struct {
-				MagicDNSSuffix string `json:"MagicDNSSuffix"`
-				BackendState   string `json:"BackendState"`
+				MagicDNSSuffix string   `json:"MagicDNSSuffix"`
+				BackendState   string   `json:"BackendState"`
+				TailscaleIPs   []string `json:"TailscaleIPs"`
+				Self           struct {
+					TailscaleIPs []string `json:"TailscaleIPs"`
+				} `json:"Self"`
 			}
 			if json.Unmarshal(out, &st) == nil {
 				ts.MagicDNSSuffix = st.MagicDNSSuffix
 				if st.BackendState == "Running" {
 					ts.Present = true
+				} else if st.BackendState != "" {
+					stopped = true
+				}
+				rawIPs := st.TailscaleIPs
+				if len(rawIPs) == 0 {
+					rawIPs = st.Self.TailscaleIPs
+				}
+				for _, raw := range rawIPs {
+					if addr, err := netip.ParseAddr(strings.TrimSpace(raw)); err == nil {
+						tsIPs = append(tsIPs, addr.Unmap())
+					}
 				}
 			}
+		}
+	}
+	if !stopped {
+		if iface := findTailscaleInterface(snapshotNetInterfaces(), tsIPs, ts.Present); iface != "" {
+			ts.Interface = iface
+			ts.Present = true
 		}
 	}
 	return ts

@@ -71,7 +71,7 @@ func automaticMembers(group string, tags, excluded []string) ([]string, error) {
 
 // buildOutbounds merges manual nodes before subscriptions, classifies automatic groups,
 // and keeps the configured chain exit separate from selectable entry nodes.
-func buildOutbounds(o Options, cfg *config.Config, hc *http.Client, rep *reporter) ([]map[string]any, []map[string]any, string, []string, error) {
+func buildOutbounds(o Options, cfg *config.Config, hc *http.Client, ts tailscaleInfo, rep *reporter) ([]map[string]any, []map[string]any, string, []string, error) {
 	if err := cfg.ValidateAutomaticGroups(); err != nil {
 		return nil, nil, "", nil, err
 	}
@@ -249,6 +249,17 @@ func buildOutbounds(o Options, cfg *config.Config, hc *http.Client, rep *reporte
 	outbounds := append([]map[string]any{main}, groups...)
 	outbounds = append(outbounds, nodes...)
 	outbounds = append(outbounds, map[string]any{"type": "direct", "tag": "direct"})
+	if ts.Present {
+		tsOut := map[string]any{
+			"type":            "direct",
+			"tag":             tailscaleOutboundTag,
+			"domain_resolver": "ts-dns",
+		}
+		if ts.Interface != "" {
+			tsOut["bind_interface"] = ts.Interface
+		}
+		outbounds = append(outbounds, tsOut)
+	}
 	exitTag := "MainProxy"
 	if cfg.ChainEnabled && chainExit != "" {
 		exitTag = chainExit

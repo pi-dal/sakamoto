@@ -229,8 +229,15 @@ func buildDNSRules(p *parsedConf, cfg *config.Config, ts tailscaleInfo, exitTag 
 	}
 	if ts.Present {
 		// Resolve *.ts.net with Tailscale quad100 before generic direct rules.
-		resolvers.servers = append(resolvers.servers, map[string]any{
-			"tag": "ts-dns", "type": "udp", "server": "100.100.100.100"})
+		// Bind directly to Tailscale's interface rather than detouring through
+		// an outbound so DNSGuard's no-UDP-detour invariant stays intact.
+		tsServer := map[string]any{
+			"tag": "ts-dns", "type": "udp", "server": "100.100.100.100",
+		}
+		if ts.Interface != "" {
+			tsServer["bind_interface"] = ts.Interface
+		}
+		resolvers.servers = append(resolvers.servers, tsServer)
 		dnsRules = append(dnsRules, map[string]any{
 			"domain_suffix": []string{"ts.net"}, "server": "ts-dns"})
 	}

@@ -260,7 +260,7 @@ func TestDecomposedRunStageHelpers(t *testing.T) {
 	cfg := config.Default()
 	cfg.BlockSTUN = true
 	cfg.BlockQUIC = true
-	routes := buildRouteRules(p, cfg, rs, "MainProxy")
+	routes := buildRouteRules(p, cfg, rs, "MainProxy", tailscaleInfo{})
 	if len(routes) < 6 {
 		t.Fatalf("unexpectedly short route rules: %d", len(routes))
 	}

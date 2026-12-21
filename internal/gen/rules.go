@@ -85,10 +85,7 @@ func addDirectRuleOverrides(p *parsedConf, ts tailscaleInfo, rep *reporter) {
 	// always-real-ip controls real versus synthetic DNS answers. We already
 	// return real addresses; it confers no permission to connect directly.
 	if ts.Present {
-		rep.printf("  + Tailscale detected: MagicDNS=%s\n", ts.MagicDNSSuffix)
-		for _, cidr := range []string{"100.64.0.0/10", "fd7a:115c:a1e0::/48"} {
-			p.addOverride("direct", "ip_cidr", cidr)
-		}
+		rep.printf("  + Tailscale detected: MagicDNS=%s iface=%s\n", ts.MagicDNSSuffix, ts.Interface)
 	}
 }
 
