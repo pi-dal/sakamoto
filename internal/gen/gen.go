@@ -77,7 +77,7 @@ func RunWithReport(o Options, report io.Writer) error {
 	if err != nil {
 		return err
 	}
-	tsCh := startTailscaleDetect(cfg.TailscaleOptimize, o.detectTailscale)
+	tsCh := startTailscaleDetect(cfg.TailscaleOptimize && !o.MobileProvider, o.detectTailscale)
 
 	p, err := loadAndPrepareConf(o.ConfPath, cfg, out, hc, rep)
 	if err != nil {

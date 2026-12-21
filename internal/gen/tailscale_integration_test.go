@@ -398,6 +398,37 @@ func TestTailscaleStoppedAndDisabledEdgeCases(t *testing.T) {
 		}
 	})
 
+	t.Run("mobile_provider_skips_host_tailscale_optimization", func(t *testing.T) {
+		dir := t.TempDir()
+		conf := filepath.Join(dir, "rules.conf")
+		nodes := filepath.Join(dir, "nodes.txt")
+		if err := os.WriteFile(conf, []byte("[General]\ndns-server=https://dns.example/dns-query\n[Rule]\nDOMAIN,proxy.example,PROXY\nFINAL,DIRECT\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(nodes, []byte("trojan://fixture@192.0.2.30:443?sni=relay.example#Approved\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cfg := config.Default()
+		cfg.TailscaleOptimize = true
+		cfg.ChainEnabled = false
+		neverCalled := func() tailscaleInfo {
+			t.Error("detectTailscale should not be invoked when MobileProvider is true")
+			return tailscaleInfo{Present: true, MagicDNSSuffix: "tail-example.ts.net", Interface: "utun9"}
+		}
+		if err := Run(Options{ConfPath: conf, NodesFile: nodes, Cfg: cfg, OutDir: dir, Quiet: true, MobileProvider: true, OmitLearningProbe: true, detectTailscale: neverCalled}); err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		raw, err := os.ReadFile(filepath.Join(dir, "config.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, forbidden := range []string{"direct-tailscale", "ts-dns", "bind_interface", "100.64.0.0/10", "fd7a:115c:a1e0::/48"} {
+			if bytes.Contains(raw, []byte(forbidden)) {
+				t.Fatalf("MobileProvider export leaked host Tailscale artifact %q:\n%s", forbidden, raw)
+			}
+		}
+	})
+
 	t.Run("tailscale_optimize_false_emits_no_tailscale_entries", func(t *testing.T) {
 		dir := t.TempDir()
 		conf := filepath.Join(dir, "rules.conf")
@@ -412,7 +443,7 @@ func TestTailscaleStoppedAndDisabledEdgeCases(t *testing.T) {
 		cfg.TailscaleOptimize = false
 		cfg.ChainEnabled = false
 		neverCalled := func() tailscaleInfo {
-			t.Fatal("detectTailscale should not be invoked when TailscaleOptimize is false")
+			t.Error("detectTailscale should not be invoked when TailscaleOptimize is false")
 			return tailscaleInfo{}
 		}
 		if err := Run(Options{ConfPath: conf, NodesFile: nodes, Cfg: cfg, OutDir: dir, Quiet: true, detectTailscale: neverCalled}); err != nil {
