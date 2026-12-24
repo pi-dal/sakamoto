@@ -262,7 +262,8 @@ func LocalRuleIncludes(data []byte) ([]string, error) {
 		}
 		for _, include := range strings.Split(value, ",") {
 			include = strings.TrimSpace(include)
-			if include == "" || strings.HasPrefix(include, "https://") || strings.HasPrefix(include, "http://") {
+			lowerInclude := strings.ToLower(include)
+			if include == "" || strings.HasPrefix(lowerInclude, "https://") || strings.HasPrefix(lowerInclude, "http://") {
 				continue
 			}
 			if !ValidSourceName("conf/" + include) {

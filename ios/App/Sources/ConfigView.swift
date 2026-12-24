@@ -163,38 +163,116 @@ final class ConfigModel: ObservableObject {
             if importSession === session { importSession = nil; downloadTask = nil; importing = false }
         }
         do {
-            guard let url = URL(string: source), url.scheme?.lowercased() == "https" else {
+            guard let rootURL = URL(string: source), rootURL.scheme?.lowercased() == "https" else {
                 importError = "the source is not a valid URL"
                 return false
             }
-            var request = URLRequest(url: url)
-            request.timeoutInterval = 30
-            guard policy.permits(url) else { throw ImportError(reason: "Source overlaps a protected DNS name") }
-            let (data, response): (Data, URLResponse) = try await withCheckedThrowingContinuation { continuation in
-                let task = session.dataTask(with: request) { data, response, error in
-                    if let data, let response, error == nil { continuation.resume(returning: (data, response)) }
-                    else { continuation.resume(throwing: error ?? URLError(.badServerResponse)) }
+            func fetchConfData(from targetURL: URL) async throws -> Data {
+                guard targetURL.scheme?.lowercased() == "https" else {
+                    throw ImportError(reason: "the source is not a valid URL")
                 }
-                downloadTask = task
-                task.resume()
+                var urlError: NSError?
+                _ = MobilecoreValidateSourceURL(targetURL.absoluteString, &urlError)
+                if let urlError {
+                    throw ImportError(reason: urlError.localizedDescription)
+                }
+                guard policy.permits(targetURL) else {
+                    throw ImportError(reason: "Source overlaps a protected DNS name")
+                }
+                var request = URLRequest(url: targetURL)
+                request.timeoutInterval = 30
+                let (data, response): (Data, URLResponse) = try await withCheckedThrowingContinuation { continuation in
+                    let task = session.dataTask(with: request) { data, response, error in
+                        if let data, let response, error == nil { continuation.resume(returning: (data, response)) }
+                        else { continuation.resume(throwing: error ?? URLError(.badServerResponse)) }
+                    }
+                    downloadTask = task
+                    task.resume()
+                }
+                try Task.checkCancellation()
+                guard importSession === session else { throw CancellationError() }
+                if let http = response as? HTTPURLResponse, http.statusCode != 200 {
+                    throw ImportError(reason: "HTTP \(http.statusCode)")
+                }
+                guard data.count <= Self.maxImportBytes else {
+                    throw ImportError(reason: "content exceeds the 16 MiB limit")
+                }
+                return data
             }
+
+            var collectedFiles: [String: String] = [:]
+            var resolvedOriginByLocal: [String: String] = [:]
+            var visitingLocal = Set<String>()
+            var visitingRemote = Set<String>()
+            var totalBytes = 0
+
+            func collectGraph(url targetURL: URL, localName: String, depth: Int) async throws {
+                guard depth <= ICloudSyncLimits.maxIncludeDepth else {
+                    throw ImportError(reason: "conf include depth limit exceeded")
+                }
+                guard !visitingLocal.contains(localName), !visitingRemote.contains(targetURL.absoluteString) else {
+                    throw ImportError(reason: "conf include cycle")
+                }
+                if let existingOrigin = resolvedOriginByLocal[localName] {
+                    guard existingOrigin == targetURL.absoluteString else {
+                        throw ImportError(reason: "conflicting relative conf include paths")
+                    }
+                    return
+                }
+                guard collectedFiles.count < ICloudSyncLimits.maxIncludeFiles else {
+                    throw ImportError(reason: "too many conf includes")
+                }
+                let data = try await fetchConfData(from: targetURL)
+                totalBytes += data.count
+                guard totalBytes <= ICloudSyncLimits.maxSourceBytes else {
+                    throw ImportError(reason: "source bundle exceeds 32 MiB")
+                }
+                let text = String(decoding: data, as: UTF8.self)
+                _ = try Self.parseImportSummary(text)
+                let localRefs: [String]
+                do {
+                    localRefs = try ICloudSyncConf.localIncludes(ofConfContent: data)
+                } catch {
+                    throw ImportError(reason: SecretMasking.maskSource(ICloudSyncStore.describe(error)))
+                }
+                visitingLocal.insert(localName)
+                visitingRemote.insert(targetURL.absoluteString)
+                defer {
+                    visitingLocal.remove(localName)
+                    visitingRemote.remove(targetURL.absoluteString)
+                }
+                let parentDir = (localName as NSString).deletingLastPathComponent
+                for ref in localRefs {
+                    let childLocal = parentDir.isEmpty ? ref : parentDir + "/" + ref
+                    guard ICloudSyncPaths.isValidSourceName(childLocal), childLocal.lowercased().hasSuffix(".conf"),
+                          let childURL = URL(string: ref, relativeTo: targetURL)?.absoluteURL else {
+                        throw ImportError(reason: "missing or invalid local conf include")
+                    }
+                    try await collectGraph(url: childURL, localName: childLocal, depth: depth + 1)
+                }
+                resolvedOriginByLocal[localName] = targetURL.absoluteString
+                collectedFiles[localName] = text
+            }
+
+            try await collectGraph(url: rootURL, localName: "conf/imported.conf", depth: 0)
             guard !Task.isCancelled, importSession === session else { return false }
             guard store.selectedProfile == profile else { throw ImportError(reason: "Configuration changed during download. Reopen the import form.") }
-            if let http = response as? HTTPURLResponse, http.statusCode != 200 {
-                importError = Self.failureMessage("HTTP \(http.statusCode)", source: source)
-                return false
+            guard let rootContent = collectedFiles["conf/imported.conf"] else {
+                throw ImportError(reason: "the content could not be read")
             }
-            guard data.count <= Self.maxImportBytes else {
-                importError = Self.failureMessage("content exceeds the 16 MiB limit", source: source)
-                return false
-            }
-            try importContent(
-                String(decoding: data, as: UTF8.self),
-                displaySource: source
+            try store.commitImportedConfFiles(
+                main: "conf/imported.conf",
+                files: collectedFiles,
+                source: ImportedSource(
+                    displaySource: SecretMasking.maskSource(source),
+                    content: rootContent
+                )
             )
             importError = nil
             importURLText = ""
             return true
+        } catch is CancellationError {
+            return false
         } catch {
             guard !Task.isCancelled, importSession === session, store.selectedProfile == profile else { return false }
             importError = Self.failureMessage(Self.reason(of: error), source: source)

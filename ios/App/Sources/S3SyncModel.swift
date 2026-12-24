@@ -76,7 +76,7 @@ final class S3SyncModel: ObservableObject {
         var bundle = store.sourceBundle
         // S3's contract is conf/<relative path>, whereas iCloud preserves
         // the TUI's runtime-relative names. Convert this snapshot explicitly.
-        if bundle.files.keys.contains(where: { $0.hasSuffix(".conf") && !$0.hasPrefix("conf/") }) {
+        if bundle.files.keys.contains(where: { $0.lowercased().hasSuffix(".conf") && !$0.hasPrefix("conf/") }) {
             let confs = bundle.files.filter { $0.key.lowercased().hasSuffix(".conf") }
             for name in confs.keys { bundle.files.removeValue(forKey: name) }
             for (name, content) in confs { bundle.files["conf/" + name] = content }

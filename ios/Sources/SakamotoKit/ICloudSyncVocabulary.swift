@@ -292,7 +292,8 @@ public enum ICloudSyncConf {
             for piece in value.split(separator: ",") {
                 let include = piece.trimmingCharacters(in: .whitespaces)
                 if include.isEmpty { continue }
-                if include.hasPrefix("https://") || include.hasPrefix("http://") { continue }
+                let lowerInclude = include.lowercased()
+                if lowerInclude.hasPrefix("https://") || lowerInclude.hasPrefix("http://") { continue }
                 guard ICloudSyncPaths.isValidSourceName("conf/" + include) else {
                     throw ICloudSyncError.unsafeInclude(include)
                 }

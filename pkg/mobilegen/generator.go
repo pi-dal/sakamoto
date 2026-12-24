@@ -50,42 +50,6 @@ func decodeSources(bundleJSON string) (sourcesync.Bundle, error) {
 	if hasNodes {
 		bundle.Files["nodes.txt"] = strings.TrimPrefix(nodeText, "\ufeff")
 	}
-	// iCloud preserves runtime-relative conf names; the host generator accepts
-	// them. The S3-only conf/ prefix restriction is intentionally not applied.
-	check := sourcesync.Bundle{Version: 1, Files: map[string]string{}}
-	for _, name := range []string{"nodes.txt", "policy.json", "subscriptions.json", sourcesync.GroupsFile} {
-		if value, ok := bundle.Files[name]; ok {
-			check.Files[name] = value
-		}
-	}
-	if err := check.Validate(); err != nil {
-		return sourcesync.Bundle{}, err
-	}
-	// Prefixing keeps the original relative topology while using the shared
-	// S3 bundle's dependency/traversal checks. The validator follows only the
-	// selected main configuration, so unrelated draft .conf files cannot block
-	// generation.
-	for name, body := range bundle.Files {
-		if strings.HasSuffix(strings.ToLower(name), ".conf") {
-			refs, err := icloud.LocalRuleIncludes([]byte(body))
-			if err != nil {
-				return sourcesync.Bundle{}, err
-			}
-			for _, ref := range refs {
-				child := path.Join(path.Dir(name), ref)
-				if _, ok := bundle.Files[child]; !ok || !strings.HasSuffix(strings.ToLower(child), ".conf") {
-					return sourcesync.Bundle{}, fmt.Errorf("missing or invalid local conf include")
-				}
-			}
-			check.Files[path.Join("conf", name)] = body
-		}
-	}
-	if bundle.MainConf != "" {
-		check.MainConf = "conf/" + bundle.MainConf
-	}
-	if err := check.Validate(); err != nil {
-		return sourcesync.Bundle{}, err
-	}
 	total := 0
 	for name, body := range bundle.Files {
 		total += len(body)
@@ -96,6 +60,68 @@ func decodeSources(bundleJSON string) (sourcesync.Bundle, error) {
 			return sourcesync.Bundle{}, fmt.Errorf("unsupported source file")
 		}
 	}
+	// iCloud preserves runtime-relative conf names; the host generator accepts
+	// them. The S3-only conf/ prefix restriction is intentionally not applied.
+	check := sourcesync.Bundle{Version: 1, Files: map[string]string{}}
+	compiledFiles := map[string]string{}
+	for _, name := range []string{"nodes.txt", "policy.json", "subscriptions.json", sourcesync.GroupsFile} {
+		if value, ok := bundle.Files[name]; ok {
+			check.Files[name] = value
+			compiledFiles[name] = value
+		}
+	}
+	if err := check.Validate(); err != nil {
+		return sourcesync.Bundle{}, err
+	}
+	// Prefixing keeps the original relative topology while using the shared
+	// S3 bundle's dependency/traversal checks. The validator follows only the
+	// selected main configuration, so unrelated draft .conf files cannot block
+	// generation.
+	if bundle.MainConf != "" {
+		if !icloud.ValidSourceName(bundle.MainConf) || !strings.HasSuffix(strings.ToLower(bundle.MainConf), ".conf") || bundle.Files[bundle.MainConf] == "" {
+			return sourcesync.Bundle{}, fmt.Errorf("main source is missing")
+		}
+		visiting := map[string]bool{}
+		var collect func(string, int) error
+		collect = func(name string, depth int) error {
+			if depth > 8 || visiting[name] {
+				return fmt.Errorf("conf include cycle or depth limit")
+			}
+			if _, seen := compiledFiles[name]; seen {
+				return nil
+			}
+			body, ok := bundle.Files[name]
+			if !ok || !strings.HasSuffix(strings.ToLower(name), ".conf") {
+				return fmt.Errorf("missing or invalid local conf include")
+			}
+			refs, err := icloud.LocalRuleIncludes([]byte(body))
+			if err != nil {
+				return err
+			}
+			visiting[name] = true
+			defer delete(visiting, name)
+			for _, ref := range refs {
+				child := path.Join(path.Dir(name), ref)
+				if _, exists := bundle.Files[child]; !exists || !strings.HasSuffix(strings.ToLower(child), ".conf") {
+					return fmt.Errorf("missing or invalid local conf include")
+				}
+				if err := collect(child, depth+1); err != nil {
+					return err
+				}
+			}
+			compiledFiles[name] = body
+			check.Files[path.Join("conf", name)] = body
+			return nil
+		}
+		if err := collect(bundle.MainConf, 0); err != nil {
+			return sourcesync.Bundle{}, err
+		}
+		check.MainConf = path.Join("conf", bundle.MainConf)
+		if err := check.Validate(); err != nil {
+			return sourcesync.Bundle{}, err
+		}
+	}
+	bundle.Files = compiledFiles
 	return bundle, nil
 }
 

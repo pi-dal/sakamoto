@@ -1103,10 +1103,36 @@ final class ConfigStore: ObservableObject {
     /// Replace the last-known-good import. Call ONLY after
     /// MobilecoreParseConfContent accepted the content.
     func commitImport(_ source: ImportedSource) throws {
-        guard importedSource?.content != source.content || importedSource?.displaySource != source.displaySource else { return }
         let name = ICloudSyncPaths.isValidSourceName(source.displaySource) && source.displaySource.lowercased().hasSuffix(".conf") ? source.displaySource : "conf/imported.conf"
-        var bundle = sourceBundle
-        bundle.mainConf = name; bundle.files[name] = source.content
+        try commitImportedConfFiles(main: name, files: [name: source.content], source: source)
+    }
+
+    /// Stage a complete validated `.conf` graph atomically so an unresolvable
+    /// local include fails during import rather than on Apply or cold launch.
+    func commitImportedConfFiles(main: String, files: [String: String], source: ImportedSource) throws {
+        let current = sourceBundle
+        guard importedSource?.content != source.content ||
+              importedSource?.displaySource != source.displaySource ||
+              current.mainConf != main ||
+              !files.allSatisfy({ current.files[$0.key] == $0.value }) else { return }
+        guard ICloudSyncPaths.isValidSourceName(main), main.lowercased().hasSuffix(".conf"), files[main] != nil else {
+            throw TunnelProfile.InvalidProfile("Invalid rule source path")
+        }
+        var bundle = current
+        bundle.mainConf = main
+        for (name, body) in files {
+            guard ICloudSyncPaths.isValidSourceName(name), name.lowercased().hasSuffix(".conf") else {
+                throw TunnelProfile.InvalidProfile("Invalid included rule source path")
+            }
+            bundle.files[name] = body
+        }
+        let encoder = JSONEncoder(); encoder.outputFormatting = .sortedKeys
+        let raw = String(decoding: try encoder.encode(bundle), as: UTF8.self)
+        do {
+            _ = try decodeSources(TunnelProfile(name: "Sources", config: "", sourceBundleJSON: raw))
+        } catch let syncError as ICloudSyncError {
+            throw TunnelProfile.InvalidProfile(SecretMasking.maskSource(ICloudSyncStore.describe(syncError)))
+        }
         try publishSources(bundle)
         importedSource = source
         if let data = try? source.encoded() {

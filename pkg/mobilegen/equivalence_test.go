@@ -1,11 +1,14 @@
 package mobilegen
 
 import (
+	"bytes"
 	"encoding/json"
 	"strings"
 	"testing"
 
+	"github.com/pi-dal/sakamoto/internal/icloud"
 	"github.com/pi-dal/sakamoto/pkg/regionaldns"
+	"github.com/sagernet/sing-box/common/srs"
 )
 
 func TestGenerateProfilePreservesRuleSetsAndRoutingSemantics(t *testing.T) {
@@ -173,5 +176,141 @@ func BenchmarkGenerateProfileWithFetcherJSON(b *testing.B) {
 		if _, err := GenerateProfileJSON(bundle, `{"mode":"auto","threshold":3}`); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+func TestGenerateProfileIgnoresUnreachableDraftConfIncludes(t *testing.T) {
+	bundle := `{
+  "version": 1,
+  "main_conf": "main.conf",
+  "files": {
+    "main.conf": "[General]\ndns-server = 192.0.2.53\ninclude = nested/site.conf\n[Rule]\nFINAL,DIRECT\n",
+    "nested/site.conf": "[Rule]\nDOMAIN,reachable.example,PROXY\n",
+    "draft.conf": "[General]\ninclude = missing-draft-child.conf\n[Rule]\nFINAL,PROXY\n",
+    "notes.conf": "# scratch draft without sections\n",
+    "nodes.txt": "trojan://fixture@192.0.2.30:443?sni=relay.example#Approved\n"
+  }
+}`
+	if err := ValidateProfileSourcesJSON(bundle); err != nil {
+		t.Fatalf("ValidateProfileSourcesJSON rejected bundle with unreachable draft conf: %v", err)
+	}
+	encoded, err := GenerateProfileJSON(bundle, `{"mode":"off","threshold":3}`)
+	if err != nil {
+		t.Fatalf("GenerateProfileJSON failed with unreachable draft conf: %v", err)
+	}
+	var pkg struct {
+		Files            map[string][]byte `json:"files"`
+		SourceBundleJSON string            `json:"sourceBundleJSON"`
+	}
+	if err := json.Unmarshal([]byte(encoded), &pkg); err != nil {
+		t.Fatalf("unmarshal generated package: %v", err)
+	}
+	if pkg.SourceBundleJSON != bundle {
+		t.Fatalf("expected original sourceBundleJSON to be preserved for sync baselines")
+	}
+	ruleSet, err := srs.Read(bytes.NewReader(pkg.Files["rules/proxy.srs"]), true)
+	if err != nil {
+		t.Fatalf("read proxy.srs: %v", err)
+	}
+	foundReachable := false
+	for _, rule := range ruleSet.Options.Rules {
+		for _, domain := range rule.DefaultOptions.Domain {
+			if domain == "reachable.example" {
+				foundReachable = true
+			}
+		}
+	}
+	if !foundReachable {
+		t.Fatalf("expected reachable.example from nested/site.conf in compiled proxy.srs: %+v", ruleSet.Options.Rules)
+	}
+}
+
+func TestValidateProfileSourcesRejectsBrokenSelectedIncludeGraph(t *testing.T) {
+	cases := []struct {
+		name    string
+		bundle  string
+		wantSub string
+	}{
+		{
+			name: "missing direct include",
+			bundle: `{
+  "version": 1,
+  "main_conf": "main.conf",
+  "files": {
+    "main.conf": "[General]\ninclude = absent.conf\n[Rule]\nFINAL,DIRECT\n",
+    "nodes.txt": "trojan://fixture@192.0.2.30:443?sni=relay.example#Approved\n"
+  }
+}`,
+			wantSub: "missing or invalid local conf include",
+		},
+		{
+			name: "missing transitive include",
+			bundle: `{
+  "version": 1,
+  "main_conf": "main.conf",
+  "files": {
+    "main.conf": "[General]\ninclude = nested/site.conf\n[Rule]\nFINAL,DIRECT\n",
+    "nested/site.conf": "[General]\ninclude = missing.conf\n[Rule]\nDOMAIN,a.example,PROXY\n",
+    "nodes.txt": "trojan://fixture@192.0.2.30:443?sni=relay.example#Approved\n"
+  }
+}`,
+			wantSub: "missing or invalid local conf include",
+		},
+		{
+			name: "non-conf local include",
+			bundle: `{
+  "version": 1,
+  "main_conf": "main.conf",
+  "files": {
+    "main.conf": "[General]\ninclude = extra.list\n[Rule]\nFINAL,DIRECT\n",
+    "nodes.txt": "trojan://fixture@192.0.2.30:443?sni=relay.example#Approved\n"
+  }
+}`,
+			wantSub: "missing or invalid local conf include",
+		},
+		{
+			name: "include cycle",
+			bundle: `{
+  "version": 1,
+  "main_conf": "a.conf",
+  "files": {
+    "a.conf": "[General]\ninclude = b.conf\n[Rule]\nFINAL,DIRECT\n",
+    "b.conf": "[General]\ninclude = a.conf\n[Rule]\nDOMAIN,a.example,PROXY\n",
+    "nodes.txt": "trojan://fixture@192.0.2.30:443?sni=relay.example#Approved\n"
+  }
+}`,
+			wantSub: "cycle",
+		},
+		{
+			name: "unsafe unselected filename",
+			bundle: `{
+  "version": 1,
+  "main_conf": "main.conf",
+  "files": {
+    "main.conf": "[General]\ndns-server = 192.0.2.53\n[Rule]\nFINAL,DIRECT\n",
+    "../escape.conf": "[Rule]\nFINAL,DIRECT\n",
+    "nodes.txt": "trojan://fixture@192.0.2.30:443?sni=relay.example#Approved\n"
+  }
+}`,
+			wantSub: "invalid source snapshot path",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateProfileSourcesJSON(tc.bundle)
+			if err == nil || !strings.Contains(strings.ToLower(err.Error()), tc.wantSub) {
+				t.Fatalf("ValidateProfileSourcesJSON() error = %v, want substring %q", err, tc.wantSub)
+			}
+		})
+	}
+}
+
+func TestLocalRuleIncludesSkipsCaseInsensitiveRemoteURL(t *testing.T) {
+	refs, err := icloud.LocalRuleIncludes([]byte("[General]\ninclude = HTTPS://rules.example/remote.conf, sub/local.conf\n[Rule]\nFINAL,DIRECT\n"))
+	if err != nil {
+		t.Fatalf("LocalRuleIncludes failed on uppercase HTTPS URL: %v", err)
+	}
+	if len(refs) != 1 || refs[0] != "sub/local.conf" {
+		t.Fatalf("LocalRuleIncludes() = %v, want [sub/local.conf]", refs)
 	}
 }

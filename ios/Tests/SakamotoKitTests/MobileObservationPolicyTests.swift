@@ -43,4 +43,10 @@ final class MobileObservationPolicyTests: XCTestCase {
         schedule.record(healthy: true); schedule.reset()
         XCTAssertEqual(schedule.delaySeconds(learning: true), 30)
     }
+
+    func testLocalIncludesSkipsCaseInsensitiveRemoteURL() throws {
+        let conf = Data("[General]\ninclude = HTTPS://rules.example/remote.conf, HTTP://rules.example/other.conf, nested/local.conf\n[Rule]\nFINAL,DIRECT\n".utf8)
+        let includes = try ICloudSyncConf.localIncludes(ofConfContent: conf)
+        XCTAssertEqual(includes, ["nested/local.conf"])
+    }
 }
