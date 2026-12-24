@@ -35,6 +35,22 @@ activation.
 
 ## Core stability and repair
 
+iOS **0.1.35 (45)** fixes spurious `missing or invalid local conf include`
+failures during **Config → Apply changes**. On-device `mobilegen` source
+validation now walks only the `.conf` include graph reachable from the selected
+`main_conf` instead of every staged `.conf` entry in `sourceBundle`, so
+unselected draft or leftover `.conf` files preserved for iCloud/S3 baselines no
+longer block generation while missing or cyclic includes on the active rule
+graph still fail closed. `ConfigModel.importFromURL` recursively fetches and
+validates relative `.conf` includes against the source HTTPS URL before staging,
+`ConfigStore.commitImport` validates the assembled `.conf` graph prior to
+persisting so an incomplete local include fails at import time rather than on
+Apply or cold launch, and `[General]` `include` parsing accepts case-insensitive
+`http(s)://` schemes across Swift and Go. This build also incorporates the
+0.2.36 generator fix keeping macOS host Tailscale interface bindings out of
+mobile generation. Recovery policy, VPN behavior and native sing-box versions
+are unchanged.
+
 iOS **0.1.34 (44)** is a second-pass performance and shared-core unification
 release. Live PacketTunnel reloads skip redundant in-extension `LibboxCheckConfig`
 passes when the incoming payload matches the main app's SHA-256 preflight
