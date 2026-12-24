@@ -401,4 +401,51 @@ final class PerformanceOptimizationAppTests: XCTestCase {
         while !condition() && Date() < end { try await Task.sleep(nanoseconds: 25_000_000) }
         XCTAssertTrue(condition(), "Condition did not succeed before timeout")
     }
+
+    @MainActor
+    func testProviderExperimentRunnerSleepFenceBlocksSleepProbes() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("sakamoto-sleep-fence-" + UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        var settings = ExperimentSettings()
+        settings.fallbackEnabled = true
+        settings.recoverAfter = 1
+        settings.fallbacks = ["MainProxy": ["RealityAuto", "OthersAuto"]]
+        settings.mode = .auto
+
+        var testedTags: [String] = []
+        let commands = ProviderExperimentRunner.RecoveryCommands(
+            test: { tag in testedTags.append(tag) },
+            select: { _, _ in },
+            settle: {},
+            advanceClock: {}
+        )
+        let runner = try ProviderExperimentRunner(
+            profileID: UUID().uuidString,
+            settings: settings,
+            content: #"{"outbounds":[{"type":"selector","tag":"MainProxy","outbounds":["RealityAuto"]},{"type":"urltest","tag":"RealityAuto","outbounds":["leaf"]},{"type":"direct","tag":"leaf"},{"type":"direct","tag":"direct"}],"route":{"final":"direct","rules":[{"rule_set":["rs-proxy"],"outbound":"MainProxy","action":"route"}]}}"#,
+            root: root,
+            recoveryCommands: commands
+        ) { _ in }
+
+        runner.pauseForSleep()
+        XCTAssertTrue(runner.isSleeping)
+        XCTAssertFalse(runner.connectionGate.shouldObserve(attachment: 0), "Sleep fence must gate out background connection events")
+
+        runner.availability(true)
+        runner.clashMode("rule")
+        let fresh = Int64(Date().timeIntervalSince1970) + 10
+        runner.updateGroups([
+            .init(tag: "MainProxy", selected: "RealityAuto", items: [.init(tag: "RealityAuto", delay: 25, testedAt: fresh)]),
+            .init(tag: "RealityAuto", selected: "leaf", items: [.init(tag: "leaf", delay: 25, testedAt: fresh)])
+        ])
+        try await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertTrue(testedTags.isEmpty, "Sleeping runner must not dispatch background URLTest probes")
+
+        runner.resumeFromWake()
+        XCTAssertFalse(runner.isSleeping)
+        XCTAssertTrue(runner.connectionGate.shouldObserve(attachment: 0), "Wake must restore connection gate observation")
+        await runner.quiesce()
+    }
 }

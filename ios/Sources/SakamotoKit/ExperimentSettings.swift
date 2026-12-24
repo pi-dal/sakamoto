@@ -171,3 +171,49 @@ public enum ExperimentFiles {
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
     }
 }
+
+/// Stat-gated reader for 1 Hz foreground Experiment status observation.
+public struct ExperimentRuntimeFileCache {
+    private var cachedPath: String?
+    private var cachedModified: Date?
+    private var cachedSize: Int?
+    private var cachedState = ExperimentRuntimeState()
+    private var hasCachedValue = false
+    private let decode: (Data) throws -> ExperimentRuntimeState
+
+    public init(decode: @escaping (Data) throws -> ExperimentRuntimeState = {
+        try JSONDecoder().decode(ExperimentRuntimeState.self, from: $0)
+    }) {
+        self.decode = decode
+    }
+
+    public mutating func read(profileID: String, root: URL) throws -> ExperimentRuntimeState {
+        let file = try ExperimentFiles.directory(profileID: profileID, root: root).appendingPathComponent("experiment-runtime.json")
+        guard FileManager.default.fileExists(atPath: file.path) else {
+            cachedPath = file.path
+            cachedModified = nil
+            cachedSize = nil
+            cachedState = ExperimentRuntimeState()
+            hasCachedValue = true
+            return cachedState
+        }
+        let values = try? file.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+        let modified = values?.contentModificationDate
+        let size = values?.fileSize
+        if hasCachedValue,
+           cachedPath == file.path,
+           let modified, let size,
+           cachedModified == modified,
+           cachedSize == size {
+            return cachedState
+        }
+        let data = try Data(contentsOf: file)
+        let decoded = try decode(data)
+        cachedPath = file.path
+        cachedModified = modified
+        cachedSize = size
+        cachedState = decoded
+        hasCachedValue = true
+        return decoded
+    }
+}

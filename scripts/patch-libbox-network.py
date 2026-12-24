@@ -14,15 +14,85 @@ def replace_once(text, old, new, label):
 
 def patch(root):
     server = root / "experimental/libbox/command_server.go"
-    source = replace_once(server.read_text(), '''\tif !C.IsIos {
+    source = replace_once(server.read_text(), '\t"github.com/sagernet/sing-box/adapter"\n\tC "github.com/sagernet/sing-box/constant"\n\t"github.com/sagernet/sing-box/daemon"\n', '\t"github.com/sagernet/sing-box/adapter"\n\t"github.com/sagernet/sing-box/daemon"\n', "command_server unused constant import")
+    source = replace_once(source, '''\tinstance.PauseManager().DevicePause()
+\tif C.IsIos {
+\t\tif s.endPauseTimer == nil {
+\t\t\ts.endPauseTimer = time.AfterFunc(time.Minute, s.endDevicePause)
+\t\t} else {
+\t\t\ts.endPauseTimer.Reset(time.Minute)
+\t\t}
+\t}
+''', '''\t// Keep sing-box paused throughout NE/screen sleep until an explicit Wake().
+\tif s.endPauseTimer != nil {
+\t\ts.endPauseTimer.Stop()
+\t}
+\tinstance.PauseManager().DevicePause()
+''', "device pause")
+    source = replace_once(source, '''\tif !C.IsIos {
 \t\tinstance.PauseManager().DeviceWake()
 \t}
-''', '''\t// Resume immediately on an NE wake; the minute timer is a fallback.
+''', '''\t// Resume immediately on an NE or screen wake.
 \tif s.endPauseTimer != nil {
 \t\ts.endPauseTimer.Stop()
 \t}
 \tinstance.PauseManager().DeviceWake()
 ''', "device wake")
+    oom_path = root / "service/oomkiller/service.go"
+    oom_service = replace_once(oom_path.read_text(), '''\tE "github.com/sagernet/sing/common/exceptions"
+\t"github.com/sagernet/sing/service"
+''', '''\tE "github.com/sagernet/sing/common/exceptions"
+\t"github.com/sagernet/sing/common/x/list"
+\t"github.com/sagernet/sing/service"
+\t"github.com/sagernet/sing/service/pause"
+''', "oomkiller pause imports")
+    oom_service = replace_once(oom_service, '''\ttimerConfig   timerConfig
+\tadaptiveTimer *adaptiveTimer
+}
+''', '''\ttimerConfig   timerConfig
+\tadaptiveTimer *adaptiveTimer
+\tpauseManager  pause.Manager
+\tpauseCallback *list.Element[pause.Callback]
+}
+''', "oomkiller pause fields")
+    oom_service = replace_once(oom_service, '''\t\trecorder:    service.FromContext[*Recorder](ctx),
+\t\ttimerConfig: config,
+\t}, nil
+''', '''\t\trecorder:     service.FromContext[*Recorder](ctx),
+\t\tpauseManager: service.FromContext[pause.Manager](ctx),
+\t\ttimerConfig:  config,
+\t}, nil
+''', "oomkiller pause wiring")
+    oom_service = replace_once(oom_service, '''\ts.adaptiveTimer.start()
+\treturn nil
+}
+
+func (s *Service) stopTimer() {
+\tif s.adaptiveTimer != nil {
+''', '''\tif s.pauseManager != nil {
+\t\ts.pauseCallback = s.pauseManager.RegisterCallback(func(event int) {
+\t\t\tswitch event {
+\t\t\tcase pause.EventDevicePaused:
+\t\t\t\ts.adaptiveTimer.stop()
+\t\t\tcase pause.EventDeviceWake:
+\t\t\t\ts.adaptiveTimer.start()
+\t\t\t}
+\t\t})
+\t\tif s.pauseManager.IsDevicePaused() {
+\t\t\treturn nil
+\t\t}
+\t}
+\ts.adaptiveTimer.start()
+\treturn nil
+}
+
+func (s *Service) stopTimer() {
+\tif s.pauseManager != nil && s.pauseCallback != nil {
+\t\ts.pauseManager.UnregisterCallback(s.pauseCallback)
+\t\ts.pauseCallback = nil
+\t}
+\tif s.adaptiveTimer != nil {
+''', "oomkiller pause lifecycle")
     monitor = root / "experimental/libbox/monitor.go"
     network = replace_once(monitor.read_text(), 'import (\n', 'import (\n\t"slices"\n', "monitor imports")
     network = replace_once(network,
@@ -125,6 +195,7 @@ func (m *Manager) SetMode(newMode string) {''', "mode change and probe cancellat
     manager_path.write_text(manager)
     instance.write_text(native)
     server.write_text(source)
+    oom_path.write_text(oom_service)
     monitor.write_text(network)
     endpoint.write_text(transport)
     (root / "protocol/tailscale/sakamoto_transport.go").write_text('''package tailscale

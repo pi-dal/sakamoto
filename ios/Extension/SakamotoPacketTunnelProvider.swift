@@ -365,7 +365,7 @@ open class SakamotoPacketTunnelProvider: NEPacketTunnelProvider {
 
     override open func sleep() async {
         writeTunnelMessage("(packet-tunnel) ne-sleep; core_running=\(commandServer?.isServiceRunning() == true)")
-        TunnelRuntimeEvidence.record(stage: "VPN sleep", message: "Core running=\(commandServer?.isServiceRunning() == true)")
+        locationRuntime.pauseForSleep()
         await MainActor.run { experimentRunner?.pauseForSleep() }
         commandServer?.pause()
     }
@@ -373,9 +373,8 @@ open class SakamotoPacketTunnelProvider: NEPacketTunnelProvider {
     override open func wake() {
         writeTunnelMessage("(packet-tunnel) ne-wake; core_running=\(commandServer?.isServiceRunning() == true)")
         commandServer?.wake()
-        TunnelRuntimeEvidence.record(stage: "VPN wake", message: "Core running=\(commandServer?.isServiceRunning() == true)")
+        locationRuntime.resumeFromWake()
         Task { @MainActor [weak self] in self?.experimentRunner?.resumeFromWake() }
-        experimentNetworkChanged()
     }
 
     func experimentNetworkChanged() {

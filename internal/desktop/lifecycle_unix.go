@@ -95,13 +95,7 @@ func projectRepair(result svc.RepairResult, err error) (HealthReport, error) {
 	return report, err
 }
 
-func runtimeRecoveryStatus(ctx context.Context, path string, cfg *config.Config, checkRegionalDNS func(*config.Config, string, func(*config.Config, string) bool) bool) (known, supported, fallback bool) {
-	ctx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
-	defer cancel()
-	reply, err := svc.SendToContext(ctx, filepath.Join(filepath.Dir(path), svc.SockName), "info")
-	if err != nil {
-		return false, false, false
-	}
+func parseRecoveryInfoReply(reply string, path string, cfg *config.Config, checkRegionalDNS func(*config.Config, string, func(*config.Config, string) bool) bool) (known, supported, fallback bool) {
 	if strings.HasPrefix(reply, "unknown:") {
 		return true, false, false
 	}
@@ -138,6 +132,20 @@ func runtimeRecoveryStatus(ctx context.Context, path string, cfg *config.Config,
 		}
 	}
 	return true, supported, info.Working.Present
+}
+
+func queryRuntimeInfo(ctx context.Context, path string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer cancel()
+	return svc.SendToContext(ctx, filepath.Join(filepath.Dir(path), svc.SockName), "info")
+}
+
+func runtimeRecoveryStatus(ctx context.Context, path string, cfg *config.Config, checkRegionalDNS func(*config.Config, string, func(*config.Config, string) bool) bool) (known, supported, fallback bool) {
+	reply, err := queryRuntimeInfo(ctx, path)
+	if err != nil {
+		return false, false, false
+	}
+	return parseRecoveryInfoReply(reply, path, cfg, checkRegionalDNS)
 }
 
 func runtimeStatus(ctx context.Context, path string) (string, error) {

@@ -159,11 +159,30 @@ func (c *Controller) update(fn func(*Snapshot)) {
 	default:
 	}
 }
+func (c *Controller) updateIfChanged(fn func(*Snapshot) bool) {
+	c.mu.Lock()
+	changed := fn(&c.state)
+	c.mu.Unlock()
+	if changed {
+		select {
+		case c.changes <- struct{}{}:
+		default:
+		}
+	}
+}
 func (c *Controller) updateSession(epoch uint64, fn func(*Snapshot)) {
 	c.update(func(s *Snapshot) {
 		if c.epoch == epoch && c.visible && s.Service == core.ServiceRunning {
 			fn(s)
 		}
+	})
+}
+func (c *Controller) updateSessionIfChanged(epoch uint64, fn func(*Snapshot) bool) {
+	c.updateIfChanged(func(s *Snapshot) bool {
+		if c.epoch == epoch && c.visible && s.Service == core.ServiceRunning {
+			return fn(s)
+		}
+		return false
 	})
 }
 func (c *Controller) SetVisible(visible bool) {
@@ -540,20 +559,31 @@ func (c *Controller) refresh(ctx context.Context) (*config.Config, string) {
 		}
 		c.mu.Unlock()
 	}
-	c.update(func(s *Snapshot) {
+	c.updateIfChanged(func(s *Snapshot) bool {
 		if !c.visible || ctx.Err() != nil {
-			return
+			return false
 		}
+		changed := !s.Observing || s.Service != service || s.DNS != dns || s.Conflict != conflict || s.ConfigReady != ready
 		s.Observing = true
 		s.Service, s.DNS, s.Conflict, s.ConfigReady = service, dns, conflict, ready
 		if service != core.ServiceRunning {
+			if len(s.Connections) > 0 || s.ConnectionsState != "" {
+				changed = true
+			}
 			clearConnections(s)
 		}
 		if known {
-			s.Health.UpgradeRequired = !supported
-			s.Health.FallbackAvailable = fallback
+			wantUpgrade := !supported
+			if s.Health.UpgradeRequired != wantUpgrade || s.Health.FallbackAvailable != fallback {
+				s.Health.UpgradeRequired = wantUpgrade
+				s.Health.FallbackAvailable = fallback
+				changed = true
+			}
 		}
 		if service != core.ServiceRunning {
+			if s.APIReady || len(s.Groups) > 0 || s.Mode != "" || len(s.Modes) > 0 || s.Probe != core.ProbeIdle || s.ProbePath != "" || (s.Traffic != Traffic{}) {
+				changed = true
+			}
 			s.APIReady = false
 			s.Groups = nil
 			s.Mode = ""
@@ -562,6 +592,7 @@ func (c *Controller) refresh(ctx context.Context) (*config.Config, string) {
 			s.ProbePath = ""
 			s.Traffic = Traffic{}
 		}
+		return changed
 	})
 	if service != core.ServiceRunning || !ready {
 		return cfg, ""
@@ -572,24 +603,30 @@ func (c *Controller) refresh(ctx context.Context) (*config.Config, string) {
 func (c *Controller) refreshExternal(ctx context.Context, cfg *config.Config, ready bool, cfgHash string) (*config.Config, string) {
 	service := core.ServiceUnavailable
 	if ready {
-		probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		client, err := sbclient.Dial(probeCtx, cfg.API.URL, cfg.API.Secret)
-		cancel()
-		if err == nil {
+		if c.currentLiveClient() != nil {
 			service = core.ServiceRunning
-			client.Close()
+		} else {
+			probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			client, err := sbclient.Dial(probeCtx, cfg.API.URL, cfg.API.Secret)
+			cancel()
+			if err == nil {
+				service = core.ServiceRunning
+				client.Close()
+			}
 		}
 	}
-	c.update(func(s *Snapshot) {
+	c.updateIfChanged(func(s *Snapshot) bool {
 		if !c.visible || ctx.Err() != nil {
-			return
+			return false
 		}
+		changed := !s.Observing || s.Service != service || s.ConfigReady != ready || s.Conflict
 		s.Observing = true
 		s.Service, s.ConfigReady, s.Conflict = service, ready, false
 		if service != core.ServiceRunning {
+			if len(s.Connections) > 0 || s.ConnectionsState != "" || s.APIReady || len(s.Groups) > 0 || s.Mode != "" || len(s.Modes) > 0 || s.Probe != core.ProbeIdle || s.ProbePath != "" || (s.Traffic != Traffic{}) {
+				changed = true
+			}
 			clearConnections(s)
-		}
-		if service != core.ServiceRunning {
 			s.APIReady = false
 			s.Groups = nil
 			s.Mode = ""
@@ -598,6 +635,7 @@ func (c *Controller) refreshExternal(ctx context.Context, cfg *config.Config, re
 			s.ProbePath = ""
 			s.Traffic = Traffic{}
 		}
+		return changed
 	})
 	if service != core.ServiceRunning {
 		return cfg, ""
@@ -608,16 +646,25 @@ func (c *Controller) refreshExternal(ctx context.Context, cfg *config.Config, re
 func (c *Controller) watchProbe(ctx context.Context, cfg *config.Config, epoch uint64) {
 	failures := 0
 	for ctx.Err() == nil {
-		c.updateSession(epoch, func(s *Snapshot) {
-			if s.Probe != core.ProbeReachable {
+		c.updateSessionIfChanged(epoch, func(s *Snapshot) bool {
+			if s.Probe != core.ProbeReachable && s.Probe != core.ProbeChecking {
 				s.Probe = core.ProbeChecking
+				return true
 			}
+			return false
 		})
 		outcome := ProbeNetwork(ctx, cfg, c.opts.ProbeURLs)
 		if ctx.Err() != nil {
 			return
 		}
-		c.updateSession(epoch, func(s *Snapshot) { s.Probe = outcome.State; s.ProbePath = outcome.Path })
+		c.updateSessionIfChanged(epoch, func(s *Snapshot) bool {
+			if s.Probe == outcome.State && s.ProbePath == outcome.Path {
+				return false
+			}
+			s.Probe = outcome.State
+			s.ProbePath = outcome.Path
+			return true
+		})
 		delay := core.ProbeSuccessRefresh
 		if outcome.State == core.ProbeReachable {
 			failures = 0
@@ -682,28 +729,71 @@ func (c *Controller) streamAPI(ctx context.Context, client *sbclient.Client, epo
 			if !ok {
 				return
 			}
-			c.updateSession(epoch, func(s *Snapshot) { s.Mode = value.Mode })
+			c.updateSessionIfChanged(epoch, func(s *Snapshot) bool {
+				if s.Mode == value.Mode {
+					return false
+				}
+				s.Mode = value.Mode
+				return true
+			})
 		case value, ok := <-groups:
 			if !ok {
 				return
 			}
-			c.updateSession(epoch, func(s *Snapshot) {
+			c.updateSessionIfChanged(epoch, func(s *Snapshot) bool {
+				changed := !s.APIReady || !daemonGroupsEqual(s.Groups, value.Group)
 				s.APIReady = true
 				s.Groups = value.Group
 				for _, g := range value.Group {
 					for _, item := range g.Items {
 						if start, pending := c.testStarted[item.Tag]; pending && item.UrlTestTime > 0 && item.UrlTestTime >= start.Unix() {
-							s.Tests[item.Tag] = core.StatusFromLatency(item.UrlTestDelay, false)
+							nextStatus := core.StatusFromLatency(item.UrlTestDelay, false)
 							if item.UrlTestDelay == 0 {
-								s.Tests[item.Tag] = core.NodeFailed
+								nextStatus = core.NodeFailed
+							}
+							if s.Tests[item.Tag] != nextStatus {
+								s.Tests[item.Tag] = nextStatus
+								changed = true
 							}
 							delete(c.testStarted, item.Tag)
 						}
 					}
 				}
+				return changed
 			})
 		}
 	}
+}
+
+func daemonGroupsEqual(a, b []*daemon.Group) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		ga, gb := a[i], b[i]
+		if (ga == nil) != (gb == nil) {
+			return false
+		}
+		if ga == nil {
+			continue
+		}
+		if ga.Tag != gb.Tag || ga.Type != gb.Type || ga.Selectable != gb.Selectable || ga.Selected != gb.Selected || ga.IsExpand != gb.IsExpand || len(ga.Items) != len(gb.Items) {
+			return false
+		}
+		for j := range ga.Items {
+			ia, ib := ga.Items[j], gb.Items[j]
+			if (ia == nil) != (ib == nil) {
+				return false
+			}
+			if ia == nil {
+				continue
+			}
+			if ia.Tag != ib.Tag || ia.Type != ib.Type || ia.UrlTestTime != ib.UrlTestTime || ia.UrlTestDelay != ib.UrlTestDelay {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func (c *Controller) watchTraffic(ctx context.Context, client *sbclient.Client, epoch uint64) {
@@ -733,13 +823,24 @@ func (c *Controller) watchTraffic(ctx context.Context, client *sbclient.Client, 
 				if !ok {
 					break stream
 				}
-				c.updateSession(epoch, func(s *Snapshot) {
-					s.Traffic = Traffic{value.TrafficAvailable, value.Uplink, value.Downlink, value.UplinkTotal, value.DownlinkTotal}
+				next := Traffic{value.TrafficAvailable, value.Uplink, value.Downlink, value.UplinkTotal, value.DownlinkTotal}
+				c.updateSessionIfChanged(epoch, func(s *Snapshot) bool {
+					if s.Traffic == next {
+						return false
+					}
+					s.Traffic = next
+					return true
 				})
 			}
 		}
 		cancel()
-		c.updateSession(epoch, func(s *Snapshot) { s.Traffic = Traffic{} })
+		c.updateSessionIfChanged(epoch, func(s *Snapshot) bool {
+			if s.Traffic == (Traffic{}) {
+				return false
+			}
+			s.Traffic = Traffic{}
+			return true
+		})
 		if !wait(ctx, 100*time.Millisecond) {
 			return
 		}
@@ -747,13 +848,21 @@ func (c *Controller) watchTraffic(ctx context.Context, client *sbclient.Client, 
 }
 
 func (c *Controller) expireTests() {
-	c.update(func(s *Snapshot) {
+	c.updateIfChanged(func(s *Snapshot) bool {
+		if len(c.testStarted) == 0 {
+			return false
+		}
+		changed := false
 		for tag, start := range c.testStarted {
 			if time.Since(start) > sbclient.URLTestNodeWait {
-				s.Tests[tag] = core.NodeFailed
+				if s.Tests[tag] != core.NodeFailed {
+					s.Tests[tag] = core.NodeFailed
+					changed = true
+				}
 				delete(c.testStarted, tag)
 			}
 		}
+		return changed
 	})
 }
 

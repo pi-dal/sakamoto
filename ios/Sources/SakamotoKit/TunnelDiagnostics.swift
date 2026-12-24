@@ -100,8 +100,17 @@ public enum TunnelDiagnostics {
         observation(key: profileReadKey, defaults: defaults)
     }
     private static func recordObservation(key: String, stage: String, detail: String, defaults: UserDefaults?) {
-        let value = TunnelControlObservation(stage: stage, host: Bundle.main.bundleIdentifier ?? "unknown",
-            processID: ProcessInfo.processInfo.processIdentifier, detail: sanitized(detail), date: Date())
+        let host = Bundle.main.bundleIdentifier ?? "unknown"
+        let cleanStage = sanitized(stage)
+        let cleanDetail = sanitized(detail)
+        if let previous = observation(key: key, defaults: defaults),
+           previous.stage == cleanStage,
+           previous.host == host,
+           previous.detail == cleanDetail {
+            return
+        }
+        let value = TunnelControlObservation(stage: cleanStage, host: host,
+            processID: ProcessInfo.processInfo.processIdentifier, detail: cleanDetail, date: Date())
         if let data = try? JSONEncoder().encode(value) { defaults?.set(data, forKey: key) }
     }
     private static func observation(key: String, defaults: UserDefaults?) -> TunnelControlObservation? {

@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/pi-dal/sakamoto/internal/config"
 )
@@ -213,9 +214,14 @@ func buildOutbounds(o Options, cfg *config.Config, hc *http.Client, ts tailscale
 	if err != nil {
 		return nil, nil, "", nil, err
 	}
+	idleTimeout := "10m"
+	if d, parseErr := time.ParseDuration(cfg.URLTest.Interval); parseErr == nil && d > 10*time.Minute {
+		idleTimeout = cfg.URLTest.Interval
+	}
 	urltest := func(tag string, members []string) map[string]any {
 		return map[string]any{"type": "urltest", "tag": tag, "outbounds": members,
-			"url": cfg.URLTest.URL, "interval": cfg.URLTest.Interval, "tolerance": cfg.URLTest.Tolerance}
+			"url": cfg.URLTest.URL, "interval": cfg.URLTest.Interval, "tolerance": cfg.URLTest.Tolerance,
+			"idle_timeout": idleTimeout}
 	}
 	var groups []map[string]any
 	var mainMembers []string

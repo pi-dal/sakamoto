@@ -166,8 +166,12 @@ class MockLocationService : Service() {
         val player = playback; val time = now()
         MockLocationRuntime.update(MockLocationSnapshot("Active", fixes, lastFix, fusedEnabled, point = point,
             routeState = player?.state(time) ?: "", routeElapsed = player?.elapsed(time) ?: 0.0, routeDuration = player?.route?.durationSeconds ?: 0))
-        val interval = (player?.route?.intervalSeconds ?: 1) * 1000L
-        val delay = if (player?.state(time) == "Moving") minOf(interval, maxOf(1L, ((player.route.durationSeconds - player.elapsed(time)) * 1000).toLong())) else interval
+        val delay = nextMockFixDelayMillis(
+            routeState = player?.state(time).orEmpty(),
+            intervalSeconds = player?.route?.intervalSeconds ?: 1,
+            durationSeconds = player?.route?.durationSeconds ?: 0,
+            elapsedSeconds = player?.elapsed(time) ?: 0.0,
+        )
         handler.postDelayed(tick, delay)
     }
     private fun notification(): Notification {
@@ -243,6 +247,19 @@ class MockLocationService : Service() {
     companion object {
         private const val CHANNEL = "virtual-location"
         private const val NOTIFICATION = 800
+        internal const val STATIC_FIX_INTERVAL_MILLIS = 5_000L
+
+        internal fun nextMockFixDelayMillis(
+            routeState: String,
+            intervalSeconds: Int = 1,
+            durationSeconds: Int = 0,
+            elapsedSeconds: Double = 0.0,
+        ): Long {
+            if (routeState != "Moving") return STATIC_FIX_INTERVAL_MILLIS
+            val intervalMillis = intervalSeconds.coerceAtLeast(1) * 1_000L
+            val remainingMillis = ((durationSeconds - elapsedSeconds) * 1_000.0).toLong().coerceAtLeast(1L)
+            return minOf(intervalMillis, remainingMillis)
+        }
         private const val START = "com.pidal.sakamoto.LOCATION_START"
         private const val STOP = "com.pidal.sakamoto.LOCATION_STOP"
         private const val START_ROUTE = "com.pidal.sakamoto.ROUTE_START"

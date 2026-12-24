@@ -20,7 +20,53 @@ import (
 	"github.com/pi-dal/sakamoto/internal/svc"
 	"github.com/pi-dal/sakamoto/internal/sysproxy"
 	"github.com/sagernet/sing-box/daemon"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
+
+const steadyProxyVerifyInterval = 5 * time.Minute
+
+type probeSchedule struct {
+	healthyRounds int
+}
+
+func (s *probeSchedule) reset() { s.healthyRounds = 0 }
+
+func (s *probeSchedule) record(healthy bool) {
+	if healthy {
+		s.healthyRounds = min(3, s.healthyRounds+1)
+	} else {
+		s.healthyRounds = 0
+	}
+}
+
+func (s *probeSchedule) nextDelay(base time.Duration, learning bool) time.Duration {
+	if base <= 0 {
+		base = 30 * time.Second
+	}
+	mult := [...]time.Duration{1, 2, 4, 10}[s.healthyRounds]
+	delay := base * mult
+	if maxIdle := max(base, 5*time.Minute); delay > maxIdle {
+		delay = maxIdle
+	}
+	if learning && delay > time.Minute {
+		delay = max(base, time.Minute)
+	}
+	return delay
+}
+
+func shouldSyncSystemProxy(hadCheck, wantManaged, lastWantManaged bool, proxyKey, lastProxyKey string, hasStateFile bool, lastSync, now time.Time) bool {
+	if !hadCheck || wantManaged != lastWantManaged || proxyKey != lastProxyKey {
+		return true
+	}
+	if !wantManaged {
+		return hasStateFile
+	}
+	if !hasStateFile {
+		return true
+	}
+	return now.Sub(lastSync) >= steadyProxyVerifyInterval
+}
 
 // Event reports a watcher transition to the TUI or logs.
 type Event struct {
@@ -132,6 +178,18 @@ func (w *Watcher) Run(ctx context.Context) error {
 				continue
 			}
 		}
+		sockPath := filepath.Join(filepath.Dir(w.cfgPath), svc.SockName)
+		if _, statErr := os.Lstat(sockPath); statErr == nil {
+			if statusReply, statusErr := svc.SendTo(sockPath, "status"); statusErr == nil && !strings.HasPrefix(statusReply, "connected") {
+				backoff = time.Second
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(5 * time.Second):
+					continue
+				}
+			}
+		}
 		connectedAt := time.Now()
 		err := w.runOnce(ctx)
 		if ctx.Err() != nil {
@@ -160,7 +218,7 @@ func (w *Watcher) proxyLoop(ctx context.Context) {
 	var lastS3Sync time.Time
 	var cfgCache configCache
 	var lastProxySync time.Time
-	var lastConnected bool
+	var lastWantManaged bool
 	var lastProxyKey string
 	var hadProxyCheck bool
 	for {
@@ -198,17 +256,19 @@ func (w *Watcher) proxyLoop(ctx context.Context) {
 			}
 			status, e := svc.SendTo(filepath.Join(filepath.Dir(w.cfgPath), svc.SockName), "status")
 			connected := e == nil && strings.HasPrefix(status, "connected")
+			wantManaged := connected && cfg.SystemProxy.Enabled && cfg.MixedInbound.Enabled
 			proxyKey := fmt.Sprintf("%v|%s|%v|%d", cfg.SystemProxy.Enabled, cfg.SystemProxy.Service, cfg.MixedInbound.Enabled, cfg.MixedInbound.Port)
 			_, beforeErr := os.Stat(stateFile)
-			needProxySync := !hadProxyCheck || connected != lastConnected || proxyKey != lastProxyKey || time.Since(lastProxySync) >= 30*time.Second || (!connected && beforeErr == nil)
+			now := time.Now()
+			needProxySync := shouldSyncSystemProxy(hadProxyCheck, wantManaged, lastWantManaged, proxyKey, lastProxyKey, beforeErr == nil, lastProxySync, now)
 			if needProxySync {
 				if err = sysproxy.Sync(stateFile, cfg, connected, sysproxy.Networksetup); err != nil {
 					w.emit("error", "system proxy sync failed: %v", err)
 				} else {
 					hadProxyCheck = true
-					lastConnected = connected
+					lastWantManaged = wantManaged
 					lastProxyKey = proxyKey
-					lastProxySync = time.Now()
+					lastProxySync = now
 					_, afterErr := os.Stat(stateFile)
 					if os.IsNotExist(beforeErr) && afterErr == nil {
 						w.emit("info", "system HTTP/HTTPS proxy enabled for browsers on port %d", cfg.MixedInbound.Port)
@@ -250,6 +310,8 @@ func (w *Watcher) runOnce(ctx context.Context) error {
 	w.emit("info", "connected to sing-box API")
 
 	groupsCh, errCh := c.SubscribeGroups(ctx)
+	modeCh, modeErrCh := c.SubscribeClashMode(ctx)
+	clashMode := "rule"
 	var connectionCh <-chan *daemon.ConnectionEvents
 	var connectionErrors <-chan error
 	var logCh <-chan *daemon.Log
@@ -273,8 +335,18 @@ func (w *Watcher) runOnce(ctx context.Context) error {
 	if w.experimentEnabled() {
 		startAuto()
 	}
-	tick := time.NewTicker(w.cfg.CheckInterval)
-	defer tick.Stop()
+	var schedule probeSchedule
+	probeTimer := time.NewTimer(schedule.nextDelay(w.cfg.CheckInterval, w.experimentEnabled()))
+	defer probeTimer.Stop()
+	resetProbeTimer := func(d time.Duration) {
+		if !probeTimer.Stop() {
+			select {
+			case <-probeTimer.C:
+			default:
+			}
+		}
+		probeTimer.Reset(d)
+	}
 	var settle *time.Timer
 	var settleCh <-chan time.Time
 	var started int64
@@ -380,6 +452,29 @@ func (w *Watcher) runOnce(ctx context.Context) error {
 			}
 		case err := <-errCh:
 			return err
+		case err := <-modeErrCh:
+			if code := status.Code(err); code == codes.Unimplemented || code == codes.NotFound {
+				modeCh = nil
+				modeErrCh = nil
+				continue
+			}
+			return err
+		case modeVal, ok := <-modeCh:
+			if !ok {
+				modeCh = nil
+				continue
+			}
+			nextMode := strings.ToLower(strings.TrimSpace(modeVal.GetMode()))
+			if nextMode == "" {
+				nextMode = "rule"
+			}
+			if nextMode != clashMode {
+				clashMode = nextMode
+				if clashMode == "rule" {
+					schedule.reset()
+					resetProbeTimer(time.Millisecond)
+				}
+			}
 		case err := <-connectionErrors:
 			return err
 		case err := <-logErrors:
@@ -426,8 +521,15 @@ func (w *Watcher) runOnce(ctx context.Context) error {
 			if !ok {
 				return fmt.Errorf("groups stream closed")
 			}
+			selectionChanged := w.fallbackSelectionChanged(w.lastSnap, g)
 			w.lastSnap = g // Consume results continuously; sleeping would stall the stream.
 			w.apiConnected.Store(true)
+			if selectionChanged && settleCh == nil && !testInFlight {
+				schedule.reset()
+				if clashMode == "rule" && w.hasEligibleFallbackSelector(g) {
+					resetProbeTimer(w.cfg.CheckInterval)
+				}
+			}
 		case req := <-w.recoveryCh:
 			if req.ctx.Err() != nil {
 				continue
@@ -445,6 +547,7 @@ func (w *Watcher) runOnce(ctx context.Context) error {
 			decision := recoveryDecision(w.cfg.FallbackEnabled, w.cfg.Fallbacks["MainProxy"], w.lastSnap, settleCh != nil || testInFlight, w.lastRecovery, time.Now())
 			if decision == "queued" {
 				w.lastRecovery = time.Now()
+				schedule.reset()
 				req.reply <- "queued"
 				startTests()
 				w.emit("info", "on-demand URL tests queued for MainProxy")
@@ -465,10 +568,7 @@ func (w *Watcher) runOnce(ctx context.Context) error {
 			}
 			settle = time.NewTimer(settleDuration)
 			settleCh = settle.C
-		case <-tick.C:
-			if settleCh != nil || testInFlight || w.lastSnap == nil || w.learningBusy.Load() {
-				continue
-			}
+		case <-probeTimer.C:
 			if latest, err := cfgCache.load(w.cfgPath, w.loadConfigFn); err == nil {
 				if experimentEnabled(latest) && autoCancel == nil {
 					startAuto()
@@ -484,33 +584,72 @@ func (w *Watcher) runOnce(ctx context.Context) error {
 				if latest.Experiment.Threshold != w.cfg.Experiment.Threshold {
 					tracker = experiment.NewTracker(latest.Experiment.Threshold)
 				}
+				if latest.CheckInterval != w.cfg.CheckInterval || latest.FallbackEnabled != w.cfg.FallbackEnabled {
+					schedule.reset()
+				}
 				w.cfg = latest
 			}
-			if !w.cfg.FallbackEnabled || len(w.cfg.Fallbacks) == 0 {
+			resetProbeTimer(schedule.nextDelay(w.cfg.CheckInterval, w.experimentEnabled()))
+			if settleCh != nil || testInFlight || w.lastSnap == nil || w.learningBusy.Load() {
+				continue
+			}
+			if clashMode != "rule" || !w.hasEligibleFallbackSelector(w.lastSnap) {
 				continue
 			}
 			startTests()
 		case <-settleCh:
 			settleCh = nil
 			if roundAccepted {
-				w.evaluate(ctx, c, started)
+				steadyPrimaryHealthy := w.evaluate(ctx, c, started)
+				schedule.record(steadyPrimaryHealthy)
 			} else {
+				schedule.reset()
 				clear(w.healthy)
 				w.emit("error", "URL test round was not fully accepted; retaining current selection")
 			}
+			resetProbeTimer(schedule.nextDelay(w.cfg.CheckInterval, w.experimentEnabled()))
 		}
 	}
 }
 
+func (w *Watcher) fallbackSelectionChanged(prev, next *daemon.Groups) bool {
+	if prev == nil || next == nil {
+		return false
+	}
+	for selTag := range w.cfg.Fallbacks {
+		a, b := findGroup(prev, selTag), findGroup(next, selTag)
+		if a != nil && b != nil && a.Selected != b.Selected {
+			return true
+		}
+	}
+	return false
+}
+
+func (w *Watcher) hasEligibleFallbackSelector(snap *daemon.Groups) bool {
+	if !w.cfg.FallbackEnabled || len(w.cfg.Fallbacks) == 0 || snap == nil {
+		return false
+	}
+	for selTag, chain := range w.cfg.Fallbacks {
+		if sel := findGroup(snap, selTag); sel != nil && indexOf(chain, sel.Selected) >= 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // evaluate uses fresh group snapshots rather than stale cached delays.
-func (w *Watcher) evaluate(ctx context.Context, c *sbclient.Client, started int64) {
+// It returns true only when every monitored automatic selector is resting on
+// its preferred primary chain head (index 0) and tested freshly healthy.
+func (w *Watcher) evaluate(ctx context.Context, c *sbclient.Client, started int64) bool {
 	if w.refreshMaintenanceHeld() {
-		return
+		return false
 	}
 	snap := w.lastSnap
 	if snap == nil {
-		return
+		return false
 	}
+	monitored := 0
+	allPrimaryHealthy := true
 	for selTag, chain := range w.cfg.Fallbacks {
 		sel := findGroup(snap, selTag)
 		if sel == nil {
@@ -521,18 +660,24 @@ func (w *Watcher) evaluate(ctx context.Context, c *sbclient.Client, started int6
 		if curIdx < 0 {
 			continue // Respect a manual selection outside the fallback chain.
 		}
+		monitored++
 		// Only current-round tests may prevent failover.
 		desired, desiredIdx := pickFallback(snap, chain, started)
 		if desired == "" {
+			allPrimaryHealthy = false
 			w.emit("error", "%s: no healthy group in fallback chain", selTag)
 			continue
 		}
 		if desired == cur {
+			if curIdx != 0 {
+				allPrimaryHealthy = false
+			}
 			for k := range w.healthy {
 				w.healthy[k] = 0
 			}
 			continue
 		}
+		allPrimaryHealthy = false
 		// Rate-limit selects on the same selector: without a minimum interval,
 		// one bad URL-test round can flap the group every check cycle and
 		// keep sing-box recomputing state at high CPU cost.
@@ -566,6 +711,7 @@ func (w *Watcher) evaluate(ctx context.Context, c *sbclient.Client, started int6
 			}
 		}
 	}
+	return monitored > 0 && allPrimaryHealthy
 }
 
 func (w *Watcher) refreshMaintenanceHeld() bool {

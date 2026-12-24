@@ -16,7 +16,16 @@ private struct VPNProvider: TimelineProvider {
     func getTimeline(in context: Context, completion: @escaping (Timeline<VPNEntry>) -> Void) {
         Task {
             let current = await entry()
-            completion(Timeline(entries: [current], policy: .after(Date().addingTimeInterval(60))))
+            let plan = current.snapshot.widgetTimelinePlan(at: current.date)
+            let entries = plan.entryDates.map { date -> VPNEntry in
+                if date == current.date { return current }
+                return VPNEntry(
+                    date: date,
+                    snapshot: current.snapshot.reconciled(with: current.snapshot.serviceState, at: date)
+                )
+            }
+            let policy: TimelineReloadPolicy = plan.nextReloadAfter.map { .after($0) } ?? .never
+            completion(Timeline(entries: entries, policy: policy))
         }
     }
     private func entry() async -> VPNEntry {

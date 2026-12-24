@@ -191,6 +191,7 @@ object CommandClientRuntime : CommandClientHandler {
 
     @Volatile private var dataVisible = false
     private val learningEnabled = java.util.concurrent.atomic.AtomicBoolean()
+    private val screenInteractive = java.util.concurrent.atomic.AtomicBoolean(true)
     private var observer: CommandClient? = null
     private val observerGeneration = java.util.concurrent.atomic.AtomicLong()
     private val observerConfigLock = Any()
@@ -262,7 +263,7 @@ object CommandClientRuntime : CommandClientHandler {
                             if (event.learning) {
                                 event.batch.forwardToExperiment()
                             }
-                            if (event.data && observerGeneration.get() == event.generation && channelConnected.value && dataVisible) {
+                            if (event.data && observerGeneration.get() == event.generation && channelConnected.value && dataVisible && screenInteractive.get()) {
                                 if (activeTracker == null || activeTrackerGen != event.generation) {
                                     flushJob?.cancel()
                                     flushJob = null
@@ -278,7 +279,7 @@ object CommandClientRuntime : CommandClientHandler {
                                     val delayMs = connectionCoalesceMillis
                                     flushJob = launch {
                                         if (delayMs > 0L) delay(delayMs)
-                                        if (dirtyGen == gen && observerGeneration.get() == gen && channelConnected.value && dataVisible) {
+                                        if (dirtyGen == gen && observerGeneration.get() == gen && channelConnected.value && dataVisible && screenInteractive.get()) {
                                             val rows = activeTracker?.snapshotRows(100) ?: emptyList()
                                             publishConnectionRows(gen, rows)
                                         }
@@ -311,7 +312,7 @@ object CommandClientRuntime : CommandClientHandler {
 
     private fun publishStatusSnapshot(generation: Long, snapshot: TrafficSnapshot?, raw: StatusMessage?) {
         synchronized(this) {
-            if (observerGeneration.get() != generation || !channelConnected.value || !dataVisible) return
+            if (observerGeneration.get() != generation || !channelConnected.value || !dataVisible || !screenInteractive.get()) return
             lastStatus = raw
             _statusFlow.value = snapshot
         }
@@ -319,7 +320,7 @@ object CommandClientRuntime : CommandClientHandler {
 
     private fun publishConnectionRows(generation: Long, rows: List<ConnectionRow>) {
         synchronized(this) {
-            if (observerGeneration.get() != generation || !channelConnected.value || !dataVisible) return
+            if (observerGeneration.get() != generation || !channelConnected.value || !dataVisible || !screenInteractive.get()) return
             connections = rows
             _connectionsFlow.value = rows
         }
@@ -350,6 +351,17 @@ object CommandClientRuntime : CommandClientHandler {
         reconfigureObserver()
     }
 
+    fun setScreenInteractive(value: Boolean) {
+        val changed = synchronized(this) {
+            if (screenInteractive.getAndSet(value) == value) false else {
+                observerGeneration.incrementAndGet()
+                if (!value) clearObservationStateLocked()
+                true
+            }
+        }
+        if (changed) reconfigureObserver()
+    }
+
     /** Serial attachment and generation checks make rapid hide/stop safe.
      * The action client is never replaced when observation demand changes. */
     private fun reconfigureObserver() {
@@ -358,8 +370,9 @@ object CommandClientRuntime : CommandClientHandler {
         val learning: Boolean
         synchronized(observerConfigLock) {
             generation = observerGeneration.incrementAndGet()
-            data = dataVisible
-            learning = learningEnabled.get()
+            val interactive = screenInteractive.get()
+            data = dataVisible && interactive
+            learning = learningEnabled.get() && interactive
         }
         val connector = observerConnector
         observerExecutor.execute {
@@ -474,6 +487,7 @@ object CommandClientRuntime : CommandClientHandler {
         val current = synchronized(this) {
             actionGeneration.incrementAndGet()
             observerGeneration.incrementAndGet()
+            screenInteractive.set(true)
             _channelConnected.value = false
             clearAllUiStateLocked()
             val old = client
@@ -809,6 +823,7 @@ object CommandClientRuntime : CommandClientHandler {
             client = null
             dataVisible = false
             learningEnabled.set(false)
+            screenInteractive.set(true)
             _channelConnected.value = false
             clearAllUiStateLocked()
         }

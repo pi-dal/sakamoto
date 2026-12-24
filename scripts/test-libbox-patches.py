@@ -165,7 +165,7 @@ with tempfile.TemporaryDirectory(prefix="sakamoto-libbox-patches-") as temporary
     snapshot.patch(root)
     run(["python3", str(REPO / "scripts/patch-libbox-location.py"), str(root)], root)
     profile.patch(root)
-    run(["gofmt", "-w", "experimental/libbox", "daemon", "protocol/tailscale", "route/rule"], root)
+    run(["gofmt", "-w", "experimental/libbox", "daemon", "protocol/tailscale", "route/rule", "service/oomkiller"], root)
     run(["go", "mod", "edit", "-require=github.com/pi-dal/sakamoto@v0.0.0", f"-replace=github.com/pi-dal/sakamoto={REPO}"], root)
     # Compile, not vet: upstream files carry vet findings the patches do not touch.
     run(["go", "build", "-mod=mod", "-tags", "with_gvisor,with_quic,with_utls,with_clash_api,with_tailscale", "./daemon", "./experimental/libbox"], root)

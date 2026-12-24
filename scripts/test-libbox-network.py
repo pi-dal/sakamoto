@@ -41,10 +41,10 @@ with tempfile.TemporaryDirectory(prefix="sakamoto-network-test-") as temporary:
     probe.write_text(saved)
     for fixture in (REPO / "scripts/libbox-tests").glob("*.go.txt"):
         package, filename = fixture.name.split("__", 1)
-        target = {"tailscale": "protocol/tailscale", "rule": "route/rule", "daemon": "daemon"}[package]
+        target = {"tailscale": "protocol/tailscale", "rule": "route/rule", "daemon": "daemon", "oomkiller": "service/oomkiller"}[package]
         (root / target / filename.removesuffix(".txt")).write_text(fixture.read_text())
-    changed = [str(root / name) for name in ["experimental/libbox/command_server.go", "experimental/libbox/monitor.go", "protocol/tailscale/endpoint.go", "protocol/tailscale/sakamoto_transport.go", "daemon/sakamoto_service.go", "daemon/sakamoto_probe.go", "route/rule/sakamoto_domains.go"]]
+    changed = [str(root / name) for name in ["experimental/libbox/command_server.go", "experimental/libbox/monitor.go", "protocol/tailscale/endpoint.go", "protocol/tailscale/sakamoto_transport.go", "daemon/sakamoto_service.go", "daemon/sakamoto_probe.go", "route/rule/sakamoto_domains.go", "service/oomkiller/service.go"]]
     subprocess.run(["gofmt", "-w", *changed], check=True)
     subprocess.run(["go", "mod", "edit", "-require=github.com/pi-dal/sakamoto@v0.0.0", f"-replace=github.com/pi-dal/sakamoto={REPO}"], cwd=root, check=True)
-    subprocess.run(["go", "test", "-mod=mod", "-race", "-tags", "with_tailscale,with_gvisor,with_wireguard,with_quic", "-run", "TestSakamoto", "-count=1", "./protocol/tailscale", "./daemon"], cwd=root, check=True)
+    subprocess.run(["go", "test", "-mod=mod", "-race", "-tags", "with_tailscale,with_gvisor,with_wireguard,with_quic", "-run", "TestSakamoto", "-count=1", "./protocol/tailscale", "./daemon", "./service/oomkiller"], cwd=root, check=True)
 print("libbox patch: drift rejection, idempotence and native connection tests passed")

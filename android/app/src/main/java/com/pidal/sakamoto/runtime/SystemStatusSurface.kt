@@ -16,9 +16,23 @@ import kotlinx.coroutines.flow.*
 object SystemStatusSurface {
     data class Display(val title: String, val detail: String, val experiment: String, val running: Boolean, val latency: WidgetPresentation.Model)
     private var job: Job? = null
+    private val _interactive = MutableStateFlow(true)
     private data class Metadata(val mode: String, val learned: Int)
     private data class Input(val state: RuntimeState, val groups: List<ConfigRepository.Group>, val status: ExperimentRuntime.Status, val physical: VpnDiagnostics.Snapshot, val metadata: Metadata)
     private data class Update(val display: Display, val status: String)
+
+    fun setInteractive(active: Boolean) {
+        _interactive.value = active
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    internal fun <T> gateWhileInteractive(
+        interactive: Flow<Boolean>,
+        upstream: () -> Flow<T>,
+    ): Flow<T> = interactive
+        .distinctUntilChanged()
+        .flatMapLatest { active -> if (active) upstream() else emptyFlow() }
+        .distinctUntilChanged()
 
     fun display(context: Context): Display = display(context, Input(MobilecoreRuntime.state.value,
         com.pidal.sakamoto.command.CommandClientRuntime.groups.value, ExperimentRuntime.status.value, VpnDiagnostics.snapshot(context),
@@ -76,35 +90,37 @@ object SystemStatusSurface {
         if (job != null) return
         val app = context.applicationContext
         job = CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
-            val preferenceChanges = ConfigRepository.changes.map { ExperimentRuntime.preferences(app) }.distinctUntilChanged().flatMapLatest { prefs -> callbackFlow<Unit> {
-                val listener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-                    if (key == "settings" || key == "learned") trySend(Unit)
-                }
-                prefs.registerOnSharedPreferenceChangeListener(listener)
-                trySend(Unit)
-                awaitClose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
-            } }
-            // Decode settings only on a persisted change, never on each
-            // group, traffic or network snapshot.
-            val metadata = merge(ConfigRepository.changes.map { Unit }, preferenceChanges)
-                .map { Metadata(ExperimentRuntime.settings(app).mode, ExperimentRuntime.learned(app).size) }
-                .distinctUntilChanged()
-            combine(MobilecoreRuntime.state, com.pidal.sakamoto.command.CommandClientRuntime.groups,
-                ExperimentRuntime.status, VpnDiagnostics.observe(app), metadata) { state, groups, status, physical, settings ->
-                Input(state, groups, status, physical, settings)
-            }.flatMapLatest { input ->
-                flow {
-                    val current = display(app, input)
-                    emit(Update(current, input.status.message))
-                    if (current.latency.latency == WidgetPresentation.Latency.FRESH) {
-                        // One deadline removes an expired latency even when
-                        // there are no other events. New facts cancel it.
-                        val expiry = (current.latency.testedAt + 121) * 1000
-                        delay((expiry - System.currentTimeMillis()).coerceAtLeast(1))
-                        emit(Update(display(app, input), input.status.message))
+            gateWhileInteractive(_interactive) {
+                val preferenceChanges = ConfigRepository.changes.map { ExperimentRuntime.preferences(app) }.distinctUntilChanged().flatMapLatest { prefs -> callbackFlow<Unit> {
+                    val listener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+                        if (key == "settings" || key == "learned") trySend(Unit)
+                    }
+                    prefs.registerOnSharedPreferenceChangeListener(listener)
+                    trySend(Unit)
+                    awaitClose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
+                } }
+                // Decode settings only on a persisted change, never on each
+                // group, traffic or network snapshot.
+                val metadata = merge(ConfigRepository.changes.map { Unit }, preferenceChanges)
+                    .map { Metadata(ExperimentRuntime.settings(app).mode, ExperimentRuntime.learned(app).size) }
+                    .distinctUntilChanged()
+                combine(MobilecoreRuntime.state, com.pidal.sakamoto.command.CommandClientRuntime.groups,
+                    ExperimentRuntime.status, VpnDiagnostics.observe(app), metadata) { state, groups, status, physical, settings ->
+                    Input(state, groups, status, physical, settings)
+                }.flatMapLatest { input ->
+                    flow {
+                        val current = display(app, input)
+                        emit(Update(current, input.status.message))
+                        if (current.latency.latency == WidgetPresentation.Latency.FRESH) {
+                            // One deadline removes an expired latency even when
+                            // there are no other events. New facts cancel it.
+                            val expiry = (current.latency.testedAt + 121) * 1000
+                            delay((expiry - System.currentTimeMillis()).coerceAtLeast(1))
+                            emit(Update(display(app, input), input.status.message))
+                        }
                     }
                 }
-            }.distinctUntilChanged().collect { update ->
+            }.collect { update ->
                 app.getSystemService(android.app.NotificationManager::class.java).notify(1, notification(app, update.display, update.status))
                 com.pidal.sakamoto.widget.VpnWidgetProvider.updateAll(app)
             }
@@ -112,6 +128,7 @@ object SystemStatusSurface {
     }
     fun stop(context: Context) {
         job?.cancel(); job = null
+        _interactive.value = true
         context.getSystemService(android.app.NotificationManager::class.java).cancel(1)
         com.pidal.sakamoto.widget.VpnWidgetProvider.updateAll(context)
     }

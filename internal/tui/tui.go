@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -49,7 +50,10 @@ type groupsMsg *daemon.Groups
 type statusMsg *daemon.Status
 type connsMsg *daemon.ConnectionEvents
 type logMsg *daemon.Log
-type connectedMsg struct{ client *sbclient.Client }
+type connectedMsg struct {
+	client         *sbclient.Client
+	setDataVisible func(bool)
+}
 type connectedModeMsg struct {
 	client *sbclient.Client
 	mode   string
@@ -162,6 +166,79 @@ type model struct {
 	dataIDs                                         []string
 	selectedConn                                    string
 	batch                                           *testBatch
+	setDataVisible                                  func(bool)
+}
+
+type dataObserver struct {
+	mu      sync.Mutex
+	visible bool
+	changed chan struct{}
+}
+
+func newDataObserver() *dataObserver {
+	return &dataObserver{changed: make(chan struct{})}
+}
+
+func (d *dataObserver) setVisible(v bool) {
+	d.mu.Lock()
+	if d.visible != v {
+		d.visible = v
+		close(d.changed)
+		d.changed = make(chan struct{})
+	}
+	d.mu.Unlock()
+}
+
+func (d *dataObserver) isVisible() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.visible
+}
+
+func (d *dataObserver) state() (bool, <-chan struct{}) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.visible, d.changed
+}
+
+func (m *model) syncDataVisibility() {
+	visible := m.page == dataPage
+	if !visible {
+		clear(m.conns)
+		m.selectedConn = ""
+	}
+	if m.setDataVisible != nil {
+		m.setDataVisible(visible)
+	}
+}
+
+func hitTargetAt(hits []hit, x, y int) (string, int) {
+	if y < 0 {
+		return "", -1
+	}
+	for _, h := range hits {
+		if y == h.y && x >= h.x0 && x < h.x1 {
+			return h.action, h.index
+		}
+	}
+	return "", -1
+}
+
+func filterTeaMsg(rawModel tea.Model, msg tea.Msg) tea.Msg {
+	v, ok := msg.(tea.MouseMsg)
+	if !ok || v.Action != tea.MouseActionMotion || v.Button != tea.MouseButtonNone {
+		return msg
+	}
+	m, ok := rawModel.(*model)
+	if !ok || m == nil {
+		return msg
+	}
+	oldAction, oldIdx := hitTargetAt(m.hits, m.hoverX, m.hoverY)
+	newAction, newIdx := hitTargetAt(m.hits, v.X, v.Y)
+	if oldAction == newAction && oldIdx == newIdx {
+		return nil
+	}
+	return msg
 }
 
 func Run(ctx context.Context, cfg *config.Config, path string) error {
@@ -175,16 +252,95 @@ func Run(ctx context.Context, cfg *config.Config, path string) error {
 	m.groups = offlineGroups(path)
 	m.rebuildRows()
 	m.buildSettings()
-	p := tea.NewProgram(m, tea.WithAltScreen(), tea.WithMouseAllMotion(), tea.WithContext(ctx))
+	p := tea.NewProgram(m, tea.WithAltScreen(), tea.WithMouseAllMotion(), tea.WithFilter(filterTeaMsg), tea.WithContext(ctx))
 	go pump(ctx, path, p)
 	_, err := p.Run()
 	return err
 }
 
+func pumpDataStreams(ctx context.Context, c *sbclient.Client, p *tea.Program, obs *dataObserver) {
+	for ctx.Err() == nil {
+		visible, changed := obs.state()
+		if !visible {
+			select {
+			case <-ctx.Done():
+				return
+			case <-changed:
+				continue
+			}
+		}
+		dataCtx, cancel := context.WithCancel(ctx)
+		cs, ce := c.SubscribeConnections(dataCtx, 2*time.Second)
+		ls, le := c.SubscribeLog(dataCtx)
+	dataStream:
+		for {
+			select {
+			case v, ok := <-cs:
+				if !ok {
+					break dataStream
+				}
+				p.Send(connsMsg(v))
+			case v, ok := <-ls:
+				if !ok {
+					break dataStream
+				}
+				p.Send(logMsg(v))
+			case <-ce:
+				break dataStream
+			case <-le:
+				break dataStream
+			case <-changed:
+				break dataStream
+			case <-ctx.Done():
+				cancel()
+				return
+			}
+		}
+		cancel()
+		if !obs.isVisible() {
+			continue
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-changed:
+		case <-time.After(time.Second):
+		}
+	}
+}
+
 func pump(ctx context.Context, path string, p *tea.Program) {
 	backoff := time.Second
-	for ctx.Err() == nil {
+	var cachedCfg *config.Config
+	var cachedMod time.Time
+	var cachedSize int64
+	loadPumpConfig := func() (*config.Config, error) {
+		st, statErr := os.Stat(path)
+		if statErr == nil && cachedCfg != nil && st.ModTime().Equal(cachedMod) && st.Size() == cachedSize {
+			return cachedCfg, nil
+		}
 		cfg, err := config.Load(path)
+		if err == nil && statErr == nil {
+			cachedCfg = cfg
+			cachedMod = st.ModTime()
+			cachedSize = st.Size()
+		}
+		return cfg, err
+	}
+	for ctx.Err() == nil {
+		sockPath := filepath.Join(filepath.Dir(path), svc.SockName)
+		if _, statErr := os.Lstat(sockPath); statErr == nil {
+			if statusReply, statusErr := svc.SendTo(sockPath, "status"); statusErr == nil && !strings.HasPrefix(statusReply, "connected") {
+				backoff = time.Second
+				select {
+				case <-time.After(2 * time.Second):
+					continue
+				case <-ctx.Done():
+					return
+				}
+			}
+		}
+		cfg, err := loadPumpConfig()
 		var c *sbclient.Client
 		if err == nil {
 			c, err = sbclient.Dial(ctx, cfg.API.URL, cfg.API.Secret)
@@ -193,12 +349,19 @@ func pump(ctx context.Context, path string, p *tea.Program) {
 			p.Send(errMsg(err))
 		} else {
 			backoff = time.Second // connected: reset for the next failure
-			p.Send(connectedMsg{c})
-			g, ge := c.SubscribeGroups(ctx)
-			mode, modeErr := c.SubscribeClashMode(ctx)
-			s, se := c.SubscribeStatus(ctx, 2*time.Second)
-			cs, ce := c.SubscribeConnections(ctx, 2*time.Second)
-			ls, le := c.SubscribeLog(ctx)
+			obs := newDataObserver()
+			p.Send(connectedMsg{client: c, setDataVisible: obs.setVisible})
+			streamCtx, cancelStream := context.WithCancel(ctx)
+			var dataWG sync.WaitGroup
+			dataWG.Add(1)
+			go func() {
+				defer dataWG.Done()
+				pumpDataStreams(streamCtx, c, p, obs)
+			}()
+			g, ge := c.SubscribeGroups(streamCtx)
+			mode, modeErr := c.SubscribeClashMode(streamCtx)
+			s, se := c.SubscribeStatus(streamCtx, 2*time.Second)
+			var lastStatus *daemon.Status
 		stream:
 			for {
 				select {
@@ -216,31 +379,26 @@ func pump(ctx context.Context, path string, p *tea.Program) {
 					if !ok {
 						break stream
 					}
-					p.Send(statusMsg(v))
-				case v, ok := <-cs:
-					if !ok {
-						break stream
+					quietDuplicate := !obs.isVisible() && lastStatus != nil &&
+						v.TrafficAvailable == lastStatus.TrafficAvailable &&
+						v.Uplink == 0 && v.Downlink == 0 &&
+						lastStatus.Uplink == 0 && lastStatus.Downlink == 0
+					lastStatus = v
+					if !quietDuplicate {
+						p.Send(statusMsg(v))
 					}
-					p.Send(connsMsg(v))
-				case v, ok := <-ls:
-					if !ok {
-						break stream
-					}
-					p.Send(logMsg(v))
 				case <-ge:
 					break stream
 				case <-modeErr:
 					break stream
 				case <-se:
 					break stream
-				case <-ce:
-					break stream
-				case <-le:
-					break stream
 				case <-ctx.Done():
 					break stream
 				}
 			}
+			cancelStream()
+			dataWG.Wait()
 			c.Close()
 			p.Send(errMsg(fmt.Errorf("core disconnected; reconnecting in %s", backoff)))
 		}
@@ -258,7 +416,7 @@ func pump(ctx context.Context, path string, p *tea.Program) {
 func shadowrocketVPNConnected() bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	return desktop.ShadowrocketConnected(ctx)
+	return desktop.ShadowrocketConnectedCached(ctx)
 }
 func queryService() tea.Msg {
 	shadowrocket := shadowrocketVPNConnected()

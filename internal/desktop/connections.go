@@ -119,13 +119,21 @@ func (c *Controller) watchConnections(ctx context.Context, cfg *config.Config, e
 }
 
 func (c *Controller) streamConnections(ctx context.Context, cfg *config.Config, epoch, generation uint64) error {
-	dialCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
-	client, err := sbclient.Dial(dialCtx, cfg.API.URL, cfg.API.Secret)
-	cancel()
-	if err != nil {
-		return err
+	client := c.currentLiveClient()
+	ownClient := false
+	if client == nil {
+		dialCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+		var err error
+		client, err = sbclient.Dial(dialCtx, cfg.API.URL, cfg.API.Secret)
+		cancel()
+		if err != nil {
+			return err
+		}
+		ownClient = true
 	}
-	defer client.Close()
+	if ownClient {
+		defer client.Close()
+	}
 	values, failures := client.SubscribeConnections(ctx, 2*time.Second)
 	active := map[string]Connection{}
 	// Lifecycle bursts can contain thousands of individual events. Fold them

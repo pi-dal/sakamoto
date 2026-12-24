@@ -17,6 +17,7 @@ private struct ProfileExperimentView: View {
     let profileID: String?
     @State private var settings = ExperimentSettings()
     @State private var runtime = ExperimentRuntimeState()
+    @State private var runtimeCache = ExperimentRuntimeFileCache()
     @State private var error: String?
     @State private var busy = false
     @State private var confirmAuto = false
@@ -239,7 +240,7 @@ private struct ProfileExperimentView: View {
     private func readRuntime() {
         guard let profileID, profileID == model.store.selectedProfileID else { return }
         do {
-            runtime = try ExperimentFiles.read(profileID: profileID, root: AppPaths.sharedDirectory())
+            runtime = try runtimeCache.read(profileID: profileID, root: AppPaths.sharedDirectory())
             runtimeUnavailable = false
         } catch {
             runtime = ExperimentRuntimeState()

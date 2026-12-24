@@ -30,6 +30,8 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.onNetwork(v)
 	case connectedMsg:
 		m.conn = v.client
+		m.setDataVisible = v.setDataVisible
+		m.syncDataVisibility()
 		c := v.client
 		return m, func() tea.Msg {
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -46,10 +48,14 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case modeMsg:
 		m.mode = string(v)
 	case errMsg:
+		wasConnected := m.conn != nil
 		m.conn = nil
+		m.setDataVisible = nil
 		m.status = nil
-		m.groups = offlineGroups(m.cfgPath)
-		m.rebuildRows()
+		if wasConnected || len(m.groups) == 0 {
+			m.groups = offlineGroups(m.cfgPath)
+			m.rebuildRows()
+		}
 		if m.serviceState == "connected" {
 			m.notice = "Reconnecting to the core"
 		}
@@ -275,14 +281,17 @@ func (m *model) onKey(v tea.KeyMsg) tea.Cmd {
 		m.menuRow, m.detailRow = -1, -1
 		m.page = (m.page + 1) % len(tabs)
 		m.aboutCopyright, m.aboutScroll = false, 0
+		m.syncDataVisibility()
 	case "shift+tab":
 		m.menuRow, m.detailRow = -1, -1
 		m.page = (m.page + len(tabs) - 1) % len(tabs)
 		m.aboutCopyright, m.aboutScroll = false, 0
+		m.syncDataVisibility()
 	case "1", "2", "3", "4", "5":
 		m.menuRow, m.detailRow = -1, -1
 		m.page = int(v.String()[0] - '1')
 		m.aboutCopyright, m.aboutScroll = false, 0
+		m.syncDataVisibility()
 	case "j", "down":
 		switch m.page {
 		case aboutPage:

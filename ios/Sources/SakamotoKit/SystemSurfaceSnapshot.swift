@@ -80,6 +80,49 @@ public struct SystemSurfaceSnapshot: Codable, Equatable, Sendable {
     }
 }
 
+public struct WidgetTimelinePlan: Equatable, Sendable {
+    public let entryDates: [Date]
+    public let nextReloadAfter: Date?
+
+    public init(entryDates: [Date], nextReloadAfter: Date?) {
+        self.entryDates = entryDates
+        self.nextReloadAfter = nextReloadAfter
+    }
+}
+
+public extension SystemSurfaceSnapshot {
+    /// Schedules exact freshness-expiration transitions and avoids 60-second
+    /// background WidgetKit polling when disconnected or steady.
+    func widgetTimelinePlan(at now: Date) -> WidgetTimelinePlan {
+        switch serviceState {
+        case .stopped, .unavailable:
+            if hasPendingControlStart(at: now) {
+                let expiry = (controlStartRequestedAt ?? now).addingTimeInterval(2.5)
+                return WidgetTimelinePlan(entryDates: [now], nextReloadAfter: max(expiry, now.addingTimeInterval(1)))
+            }
+            return WidgetTimelinePlan(entryDates: [now], nextReloadAfter: nil)
+        case .starting, .stopping:
+            return WidgetTimelinePlan(entryDates: [now], nextReloadAfter: now.addingTimeInterval(15))
+        case .running:
+            var dates: [Date] = [now]
+            if latencyIsFresh(at: now), let measuredAt {
+                let expiry = measuredAt.addingTimeInterval(121)
+                if expiry > now, !dates.contains(expiry) {
+                    dates.append(expiry)
+                }
+            }
+            if phase == .reachable, (0...120).contains(now.timeIntervalSince(updatedAt)) {
+                let expiry = updatedAt.addingTimeInterval(121)
+                if expiry > now, !dates.contains(expiry) {
+                    dates.append(expiry)
+                }
+            }
+            dates.sort()
+            return WidgetTimelinePlan(entryDates: dates, nextReloadAfter: now.addingTimeInterval(900))
+        }
+    }
+}
+
 public enum SystemSurfaceStore {
     public static let groupIdentifier = "group.com.pidal.sakamoto"
     private static let key = "sakamoto.system-surface.v1"
@@ -92,6 +135,11 @@ public enum SystemSurfaceStore {
     }
 
     public static func write(_ snapshot: SystemSurfaceSnapshot, defaults: UserDefaults? = UserDefaults(suiteName: groupIdentifier)) {
+        if let existing = defaults?.data(forKey: key),
+           let previous = try? JSONDecoder().decode(SystemSurfaceSnapshot.self, from: existing),
+           previous == snapshot {
+            return
+        }
         guard let data = try? JSONEncoder().encode(snapshot) else { return }
         defaults?.set(data, forKey: key)
     }

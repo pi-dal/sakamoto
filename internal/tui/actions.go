@@ -102,6 +102,7 @@ func (m *model) click(x, y int) tea.Cmd {
 		case "tab":
 			m.page = h.index
 			m.aboutCopyright, m.aboutScroll = false, 0
+			m.syncDataVisibility()
 		case "about-copyright":
 			m.aboutCopyright, m.aboutScroll = true, 0
 		case "about-back":

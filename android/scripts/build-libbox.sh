@@ -47,7 +47,8 @@ python3 "${REPO_ROOT}/scripts/patch-libbox-snapshot.py" "${WORK}/sing-box"
 gofmt -w "${WORK}/sing-box/experimental/libbox/log.go"
 gofmt -w "${WORK}/sing-box/experimental/libbox/command_server.go" "${WORK}/sing-box/experimental/libbox/monitor.go" \
     "${WORK}/sing-box/protocol/tailscale/endpoint.go" "${WORK}/sing-box/protocol/tailscale/sakamoto_transport.go" \
-    "${WORK}/sing-box/daemon/sakamoto_service.go" "${WORK}/sing-box/route/rule/sakamoto_domains.go"
+    "${WORK}/sing-box/daemon/sakamoto_service.go" "${WORK}/sing-box/route/rule/sakamoto_domains.go" \
+    "${WORK}/sing-box/service/oomkiller/service.go"
 
 # The Android bind keeps the official tags, linker flags, API levels and
 # io.nekohasekai package prefix. Its additional package is local project code.

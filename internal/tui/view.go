@@ -43,19 +43,8 @@ func (m *model) activeNode() string {
 
 // offlineGroups reads generated config so groups remain browsable while offline.
 func offlineGroups(cfgPath string) []*daemon.Group {
-	data, err := os.ReadFile(filepath.Join(filepath.Dir(cfgPath), "config.json"))
-	if err != nil {
-		return nil
-	}
-	var cfg struct {
-		Outbounds []struct {
-			Type      string   `json:"type"`
-			Tag       string   `json:"tag"`
-			Default   string   `json:"default"`
-			Outbounds []string `json:"outbounds"`
-		} `json:"outbounds"`
-	}
-	if json.Unmarshal(data, &cfg) != nil {
+	cfg, ok := cachedRuntimeConfig(filepath.Join(filepath.Dir(cfgPath), "config.json"))
+	if !ok {
 		return nil
 	}
 	types := map[string]string{}
@@ -81,23 +70,11 @@ func offlineGroups(cfgPath string) []*daemon.Group {
 
 func exitFromConfig(cfgPath string) string {
 	path := filepath.Join(filepath.Dir(cfgPath), "config.json")
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return "Not generated"
-	}
-	var cfg struct {
-		Route struct {
-			Final string `json:"final"`
-		} `json:"route"`
-		Outbounds []struct {
-			Tag        string `json:"tag"`
-			Type       string `json:"type"`
-			Detour     string `json:"detour"`
-			Server     string `json:"server"`
-			ServerPort int    `json:"server_port"`
-		} `json:"outbounds"`
-	}
-	if json.Unmarshal(data, &cfg) != nil {
+	cfg, ok := cachedRuntimeConfig(path)
+	if !ok {
+		if _, err := os.Stat(path); err != nil {
+			return "Not generated"
+		}
 		return "Invalid config"
 	}
 	for _, o := range cfg.Outbounds {
@@ -527,8 +504,9 @@ type cachedRuntime struct {
 		Servers []struct{ Tag, Type, Server string } `json:"servers"`
 	} `json:"dns"`
 	Outbounds []struct {
-		Tag, Type, Server string
-		ServerPort        int `json:"server_port"`
+		Tag, Type, Server, Default, Detour string
+		Outbounds                          []string `json:"outbounds"`
+		ServerPort                         int      `json:"server_port"`
 	} `json:"outbounds"`
 	serverByTag map[string]string
 }
@@ -545,7 +523,50 @@ var (
 	tuiNodesSize     int64
 	tuiNodesParsed   []gen.NodeEntry
 	tuiNodesValid    bool
+	tuiGeneralPath   string
+	tuiGeneralMod    time.Time
+	tuiGeneralSize   int64
+	tuiGeneralLines  []string
+	tuiGeneralValid  bool
 )
+
+func cachedGeneralLines(confPath string) ([]string, error) {
+	st, err := os.Stat(confPath)
+	if err != nil {
+		return nil, err
+	}
+	tuiCacheMu.Lock()
+	if tuiGeneralValid && tuiGeneralPath == confPath && tuiGeneralMod.Equal(st.ModTime()) && tuiGeneralSize == st.Size() {
+		res := append([]string(nil), tuiGeneralLines...)
+		tuiCacheMu.Unlock()
+		return res, nil
+	}
+	tuiCacheMu.Unlock()
+	raw, err := os.ReadFile(confPath)
+	if err != nil {
+		return nil, err
+	}
+	var lines []string
+	section := ""
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "[") {
+			section = line
+			continue
+		}
+		if section == "[General]" && line != "" && !strings.HasPrefix(line, "#") {
+			lines = append(lines, line)
+		}
+	}
+	tuiCacheMu.Lock()
+	tuiGeneralPath = confPath
+	tuiGeneralMod = st.ModTime()
+	tuiGeneralSize = st.Size()
+	tuiGeneralLines = lines
+	tuiGeneralValid = true
+	tuiCacheMu.Unlock()
+	return append([]string(nil), lines...), nil
+}
 
 func cachedRuntimeConfig(path string) (cachedRuntime, bool) {
 	st, err := os.Stat(path)
@@ -618,21 +639,13 @@ func (m *model) sectionDetails(i int) []string {
 		if u, err := url.Parse(confPath); err == nil && (u.Scheme == "http" || u.Scheme == "https") {
 			confPath = filepath.Join(filepath.Dir(m.cfgPath), "imports", "macOS.conf")
 		}
-		f, err := os.ReadFile(confPath)
+		lines, err := cachedGeneralLines(confPath)
 		if err != nil {
 			return []string{"Source config is not cached; import or refresh it first"}
 		}
-		section := ""
-		for _, line := range strings.Split(string(f), "\n") {
-			line = strings.TrimSpace(line)
-			if strings.HasPrefix(line, "[") {
-				section = line
-				continue
-			}
-			if section == "[General]" && line != "" && !strings.HasPrefix(line, "#") {
-				// Truncate long lists here; the full values remain in the source file.
-				result = append(result, trunc(line, max(25, m.width-5)))
-			}
+		for _, line := range lines {
+			// Truncate long lists here; the full values remain in the source file.
+			result = append(result, trunc(line, max(25, m.width-5)))
 		}
 		return result
 	case 1:

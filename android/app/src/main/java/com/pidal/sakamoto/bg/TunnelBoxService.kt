@@ -32,6 +32,35 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import org.json.JSONObject
 
+/** Coordinates deduplicated screen-off / screen-on transitions across libbox core and JVM observers. */
+internal class ScreenInteractiveCoordinator(
+    private val onCorePause: () -> Unit,
+    private val onCoreWake: () -> Unit,
+    private val onExperimentInteractive: (Boolean) -> Unit = ExperimentRuntime::setInteractive,
+    private val onSurfaceInteractive: (Boolean) -> Unit = SystemStatusSurface::setInteractive,
+) {
+    private val interactive = AtomicBoolean(true)
+
+    fun onScreenInteractive(active: Boolean) {
+        if (interactive.getAndSet(active) == active) return
+        if (active) {
+            onCoreWake()
+            onExperimentInteractive(true)
+            onSurfaceInteractive(true)
+        } else {
+            onSurfaceInteractive(false)
+            onExperimentInteractive(false)
+            onCorePause()
+        }
+    }
+
+    fun reset() {
+        interactive.set(true)
+        onExperimentInteractive(true)
+        onSurfaceInteractive(true)
+    }
+}
+
 /** One native lifecycle worker; Go owns admission, generations and repair policy. */
 class TunnelBoxService(private val service: Service, private val platformInterface: PlatformInterface) : CommandServerHandler {
     companion object {
@@ -84,6 +113,11 @@ class TunnelBoxService(private val service: Service, private val platformInterfa
     private val admissionLock = Any()
     private var tun: ParcelFileDescriptor? = null
     private var receiverRegistered = false
+    private var screenReceiverRegistered = false
+    private val screenCoordinator = ScreenInteractiveCoordinator(
+        onCorePause = { if (!stopping.get()) worker.execute { if (!stopping.get()) runCatching { commandServer?.pause() } } },
+        onCoreWake = { if (!stopping.get()) worker.execute { if (!stopping.get()) runCatching { commandServer?.wake() } } },
+    )
     private data class Profile(val content: String, val metadata: String, val retained: Boolean = false)
     private var applied: Profile? = null
     // The lifecycle worker owns this permission. A failed Apply keeps the confirmed selection pinned.
@@ -101,6 +135,14 @@ class TunnelBoxService(private val service: Service, private val platformInterfa
     }
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) { if (intent.action == ACTION_CLOSE) stopService() }
+    }
+    private val screenReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            when (intent.action) {
+                Intent.ACTION_SCREEN_OFF -> screenCoordinator.onScreenInteractive(false)
+                Intent.ACTION_SCREEN_ON -> screenCoordinator.onScreenInteractive(true)
+            }
+        }
     }
 
     /** Establishment and stop share a short fd publication lock. A late fd is closed. */
@@ -132,6 +174,11 @@ class TunnelBoxService(private val service: Service, private val platformInterfa
         if (!receiverRegistered) {
             ContextCompat.registerReceiver(service, receiver, IntentFilter(ACTION_CLOSE), ContextCompat.RECEIVER_NOT_EXPORTED)
             receiverRegistered = true
+        }
+        if (!screenReceiverRegistered) {
+            val screenFilter = IntentFilter(Intent.ACTION_SCREEN_OFF).apply { addAction(Intent.ACTION_SCREEN_ON) }
+            ContextCompat.registerReceiver(service, screenReceiver, screenFilter, ContextCompat.RECEIVER_NOT_EXPORTED)
+            screenReceiverRegistered = true
         }
         val operation = ticket
         worker.execute {
@@ -404,6 +451,7 @@ class TunnelBoxService(private val service: Service, private val platformInterfa
         }
     }
     private fun closeNative() {
+        screenCoordinator.reset()
         ExperimentRuntime.stop(); CommandClientRuntime.stop(); DefaultNetworkMonitor.stop()
         closingNative = true
         try {
@@ -417,7 +465,9 @@ class TunnelBoxService(private val service: Service, private val platformInterfa
     }
     private fun finishService(state: String) {
         stopping.set(true)
+        if (screenReceiverRegistered) { runCatching { service.unregisterReceiver(screenReceiver) }; screenReceiverRegistered = false }
         if (receiverRegistered) { runCatching { service.unregisterReceiver(receiver) }; receiverRegistered = false }
+        screenCoordinator.reset()
         SystemStatusSurface.stop(service)
         completedState = state
         if (destroyed) releaseOwnership()

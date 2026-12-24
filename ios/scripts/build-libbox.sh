@@ -53,7 +53,8 @@ gofmt -w "${WORK}/sing-box/experimental/libbox/sakamoto_location.go" "${WORK}/si
 gofmt -w "${WORK}/sing-box/experimental/libbox/log.go"
 gofmt -w "${WORK}/sing-box/experimental/libbox/command_server.go" "${WORK}/sing-box/experimental/libbox/monitor.go" \
     "${WORK}/sing-box/protocol/tailscale/endpoint.go" "${WORK}/sing-box/protocol/tailscale/sakamoto_transport.go" \
-    "${WORK}/sing-box/daemon/sakamoto_service.go" "${WORK}/sing-box/route/rule/sakamoto_domains.go"
+    "${WORK}/sing-box/daemon/sakamoto_service.go" "${WORK}/sing-box/route/rule/sakamoto_domains.go" \
+    "${WORK}/sing-box/service/oomkiller/service.go"
 
 python3 "${REPO_ROOT}/scripts/patch-libbox-builder.py" "${WORK}/sing-box" apple "${DETECTED_VERSION#v}-sakamoto"
 gofmt -w "${WORK}/sing-box/cmd/internal/build_libbox/main.go"

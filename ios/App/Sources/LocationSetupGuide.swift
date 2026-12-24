@@ -106,7 +106,9 @@ struct LocationSetupGuide: View {
                 verificationBaseline = model.snapshot.patched
                 while !Task.isCancelled {
                     do { try await Task.sleep(nanoseconds: 2_000_000_000) } catch { return }
-                    await model.refresh()
+                    if scenePhase == .active {
+                        await model.refresh()
+                    }
                 }
             }
             .onChange(of: scenePhase) { phase in if phase == .active { Task { await model.refresh() } } }

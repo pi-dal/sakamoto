@@ -154,7 +154,6 @@ public enum SystemTunnelControl {
             TunnelDiagnostics.recordControlProfileRead(managerCount: managers.count, matched: false, nativeStatus: nil)
             return nil
         }
-        try await manager.loadFromPreferences()
         TunnelDiagnostics.recordControlProfileRead(managerCount: managers.count, matched: true, nativeStatus: manager.connection.status.rawValue)
         return manager
     }

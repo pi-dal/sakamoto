@@ -13,6 +13,80 @@ import kotlinx.coroutines.flow.StateFlow
 import org.json.JSONArray
 import org.json.JSONObject
 
+/** Coordinates periodic experiment probes across screen-off parking and remaining backoff deadlines. */
+internal class ExperimentProbeLoop(
+    private val nowMillis: () -> Long = System::currentTimeMillis,
+) {
+    private val interactive = java.util.concurrent.atomic.AtomicBoolean(true)
+    private val deadlineGeneration = java.util.concurrent.atomic.AtomicLong()
+    @Volatile private var nextProbeAtMillis = 0L
+    @Volatile private var wakeups = Channel<Unit>(Channel.CONFLATED)
+
+    fun reset(activeInteractive: Boolean = interactive.get()) {
+        interactive.set(activeInteractive)
+        deadlineGeneration.incrementAndGet()
+        nextProbeAtMillis = 0L
+        wakeups.close()
+        wakeups = Channel(Channel.CONFLATED)
+    }
+
+    fun close() {
+        deadlineGeneration.incrementAndGet()
+        nextProbeAtMillis = 0L
+        interactive.set(true)
+        wakeups.close()
+    }
+
+    fun setInteractive(active: Boolean): Boolean {
+        val changed = interactive.getAndSet(active) != active
+        if (changed) {
+            wakeups.trySend(Unit)
+        }
+        return changed
+    }
+
+    fun isInteractive(): Boolean = interactive.get()
+
+    fun wakeAndInvalidateDeadline() {
+        deadlineGeneration.incrementAndGet()
+        nextProbeAtMillis = 0L
+        wakeups.trySend(Unit)
+    }
+
+    fun wake() {
+        wakeups.trySend(Unit)
+    }
+
+    suspend fun run(runRound: suspend () -> Long?) {
+        while (currentCoroutineContext().isActive) {
+            if (!interactive.get()) {
+                wakeups.receive()
+                continue
+            }
+            val remaining = nextProbeAtMillis - nowMillis()
+            if (remaining > 0L) {
+                withTimeoutOrNull(remaining) { wakeups.receive() }
+                continue
+            }
+            val genBefore = deadlineGeneration.get()
+            val nextDelay = runRound()
+            if (deadlineGeneration.get() != genBefore) {
+                continue
+            }
+            if (nextDelay == null) {
+                nextProbeAtMillis = 0L
+                if (interactive.get()) wakeups.receive()
+            } else {
+                val delayMs = nextDelay.coerceAtLeast(1L)
+                nextProbeAtMillis = nowMillis() + delayMs
+                if (interactive.get()) {
+                    withTimeoutOrNull(delayMs) { wakeups.receive() }
+                }
+            }
+        }
+    }
+}
+
 /** Phone-owned experimentation while the VPN service runs. Host Tracker owns evidence. */
 object ExperimentRuntime {
     data class Settings(val mode: String = "off", val threshold: Int = 3, val cfRegion: Boolean = false, val fallback: Boolean = false, val recoverAfter: Int = 2, val needsLearningConfirmation: Boolean = false, val needsFallbackConfirmation: Boolean = false, val showLegacyFinalGuidance: Boolean = false) {
@@ -38,7 +112,7 @@ object ExperimentRuntime {
     private var updateDomains: ((String) -> Unit)? = null
     @Volatile private var context: Context? = null
     private val schedule = ExperimentProbeSchedule()
-    private var wakeups = Channel<Unit>(Channel.CONFLATED)
+    private val probeLoop = ExperimentProbeLoop()
     private var recoveryJob: Job? = null
     @Volatile private var verificationChange = "Network or policy changed"
     private val networkGeneration = java.util.concurrent.atomic.AtomicLong()
@@ -46,6 +120,11 @@ object ExperimentRuntime {
     private var observedGroups: List<ConfigRepository.Group> = emptyList()
     private var monitoredSelectors = setOf("MainProxy")
     private var observedMode = ""
+
+    fun setInteractive(active: Boolean) {
+        probeLoop.setInteractive(active)
+        CommandClientRuntime.setScreenInteractive(active)
+    }
 
     fun networkChanged() {
         if (!activeSettings.requiresMonitoring || scope == null) return
@@ -55,9 +134,10 @@ object ExperimentRuntime {
         tracker = if (activeSettings.learningEnabled) Mobileexperiment.newExperimentTracker(activeSettings.threshold) else null
         healthSince = System.currentTimeMillis() / 1000 + 1
         schedule.reset()
+        probeLoop.wakeAndInvalidateDeadline()
         scope?.launch {
             recoveryJob?.cancelAndJoin()
-            wakeups.trySend(Unit)
+            probeLoop.wakeAndInvalidateDeadline()
         }
     }
 
@@ -65,8 +145,10 @@ object ExperimentRuntime {
         val next = MobilecoreRuntime.state.value.routingMode.lowercase()
         if (next != observedMode) {
             observedMode = next; verificationChange = "Routing mode changed"; networkGeneration.incrementAndGet(); activeCheck?.cancel()
+            if (scope != null) probeLoop.wakeAndInvalidateDeadline()
+        } else if (scope != null) {
+            probeLoop.wake()
         }
-        if (scope != null) wakeups.trySend(Unit)
     }
 
     @Synchronized fun groupsChanged(groups: List<ConfigRepository.Group>) {
@@ -77,7 +159,7 @@ object ExperimentRuntime {
         if (selectionChanged) { verificationChange = "Proxy selection changed"; networkGeneration.incrementAndGet(); activeCheck?.cancel() }
         observedGroups = groups
         if (!settling && (selectionChanged || ((previous?.delay ?: 0) > 0 && (current?.delay ?: 0) <= 0))) {
-            schedule.reset(); wakeups.trySend(Unit)
+            schedule.reset(); probeLoop.wakeAndInvalidateDeadline()
         } else if (!settling && !activeSettings.fallback && current != null && current.testedAt > (previous?.testedAt ?: 0)) {
             schedule.record(current.delay > 0 && System.currentTimeMillis() / 1000 - current.testedAt in 0..120)
         }
@@ -257,11 +339,11 @@ object ExperimentRuntime {
         val owner = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         scope = owner
         attempts = Channel(Channel.RENDEZVOUS)
-        wakeups = Channel(Channel.CONFLATED)
+        probeLoop.reset()
         job = owner.launch {
             _status.value = Status("Monitoring while VPN runs")
             if (activeSettings.learningEnabled) launch { for (domain in attempts) promote(context, domain) }
-            while (isActive) {
+            probeLoop.run {
                 var recoveryState = "unavailable"
                 if (!settling && !_status.value.pending && CommandClientRuntime.channelConnected.value) {
                     recoveryState = if (activeSettings.fallback) recover(false) else "disabled"
@@ -273,8 +355,8 @@ object ExperimentRuntime {
                     }
                 }
                 val mode = MobilecoreRuntime.state.value.routingMode.lowercase()
-                if (recoveryState == "mode" || (mode.isNotEmpty() && mode != "rule") || (!activeSettings.learningEnabled && recoveryState in setOf("disabled", "manual"))) wakeups.receive()
-                else withTimeoutOrNull(schedule.delayMillis(activeSettings.learningEnabled)) { wakeups.receive() }
+                if (recoveryState == "mode" || (mode.isNotEmpty() && mode != "rule") || (!activeSettings.learningEnabled && recoveryState in setOf("disabled", "manual"))) null
+                else schedule.delayMillis(activeSettings.learningEnabled)
             }
         }
     }
@@ -286,7 +368,7 @@ object ExperimentRuntime {
     @Synchronized fun stop() {
         activeCheck?.cancel(); networkGeneration.incrementAndGet()
         scope?.cancel(); scope = null; job = null; recoveryJob = null
-        wakeups.close(); schedule.reset(); observedGroups = emptyList()
+        probeLoop.close(); schedule.reset(); observedGroups = emptyList()
         CommandClientRuntime.setLearningEnabled(false)
         learningCooldown.clear(); lastVerificationAt = 0; recoveryAt = 0
         attempts.close(); persistVerified = null; tracker = null; updateDomains = null; prober = null; context = null; settling = false; recoveries.clear()

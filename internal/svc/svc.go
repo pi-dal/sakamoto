@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -42,6 +43,9 @@ type Server struct {
 	dnsProbeContext        func(context.Context, string) error
 	dnsPorts               func(string) error
 	vpnConnected           func() bool
+	utunSignature          func() string
+	conflictInterval       time.Duration
+	conflictWake           chan struct{}
 	command                func(string, string, string) *exec.Cmd
 	dnsStatus              string
 	dnsWait                time.Duration
@@ -67,7 +71,7 @@ type Server struct {
 }
 
 func NewServer(cfgPath, workDir string) *Server {
-	s := &Server{cfgPath: cfgPath, workDir: workDir, dnsRun: sysdns.Networksetup, dnsActivateRun: sysdns.NetworksetupContext, dnsProbeContext: sysdns.ProbeContext, dnsPorts: sysdns.PortsFree, vpnConnected: shadowrocketVPNConnected, dnsWait: 25 * time.Second,
+	s := &Server{cfgPath: cfgPath, workDir: workDir, dnsRun: sysdns.Networksetup, dnsActivateRun: sysdns.NetworksetupContext, dnsProbeContext: sysdns.ProbeContext, dnsPorts: sysdns.PortsFree, vpnConnected: shadowrocketVPNConnected, utunSignature: activeUtunSignature, conflictInterval: 3 * time.Second, conflictWake: make(chan struct{}, 1), dnsWait: 25 * time.Second,
 		retryDelay: 2 * time.Second, stablePeriod: recovery.StableInterval, version: "development",
 		command: func(binary, path, dir string) *exec.Cmd {
 			cmd := exec.Command(binary, "run", "-c", path, "-D", dir)
@@ -180,31 +184,119 @@ func (s *Server) RunContext(ctx context.Context) error {
 	}
 }
 
-func (s *Server) monitorVPNConflict(ctx context.Context) {
-	ticker := time.NewTicker(3 * time.Second)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
+func (s *Server) notifyConflictMonitor() {
+	if s.conflictWake == nil {
+		return
+	}
+	select {
+	case s.conflictWake <- struct{}{}:
+	default:
+	}
+}
+
+func activeUtunSignature() string {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return ""
+	}
+	var entries []string
+	for _, iface := range ifaces {
+		if !strings.HasPrefix(iface.Name, "utun") {
+			continue
 		}
+		addrs, err := iface.Addrs()
+		var addrList []string
+		if err == nil {
+			for _, a := range addrs {
+				addrList = append(addrList, a.String())
+			}
+			sort.Strings(addrList)
+		}
+		entries = append(entries, fmt.Sprintf("%s:%d:%s", iface.Name, iface.Flags, strings.Join(addrList, ",")))
+	}
+	sort.Strings(entries)
+	return strings.Join(entries, "|")
+}
+
+func (s *Server) monitorVPNConflict(ctx context.Context) {
+	const fallbackVerifyInterval = 5 * time.Minute
+	interval := s.conflictInterval
+	if interval <= 0 {
+		interval = 3 * time.Second
+	}
+	for {
 		s.mu.Lock()
 		running := s.runningLocked()
 		s.mu.Unlock()
 		if !running {
+			select {
+			case <-ctx.Done():
+				return
+			case <-s.conflictWake:
+				continue
+			}
+		}
+
+		ticker := time.NewTicker(interval)
+		var lastUtun string
+		var lastChecked time.Time
+		haveChecked := false
+		checkNow := func() bool {
+			s.mu.Lock()
+			stillRunning := s.runningLocked()
+			s.mu.Unlock()
+			if !stillRunning {
+				return false
+			}
+			sig := ""
+			if s.utunSignature != nil {
+				sig = s.utunSignature()
+			}
+			needCheck := !haveChecked || sig == "" || sig != lastUtun || time.Since(lastChecked) >= fallbackVerifyInterval
+			if !needCheck {
+				return true
+			}
+			conflict := s.vpnConnected()
+			haveChecked = true
+			lastUtun = sig
+			lastChecked = time.Now()
+			if conflict {
+				s.mu.Lock()
+				stillRunning = s.runningLocked()
+				s.mu.Unlock()
+				if stillRunning {
+					s.appendLog("Shadowrocket VPN connected; stopping sing-box to avoid two active TUNs")
+					s.stop()
+					return false
+				}
+			}
+			return true
+		}
+
+		if !checkNow() {
+			ticker.Stop()
 			continue
 		}
-		if !s.vpnConnected() {
-			continue
+	activeLoop:
+		for {
+			select {
+			case <-ctx.Done():
+				ticker.Stop()
+				return
+			case <-s.conflictWake:
+				s.mu.Lock()
+				stillRunning := s.runningLocked()
+				s.mu.Unlock()
+				if !stillRunning {
+					break activeLoop
+				}
+			case <-ticker.C:
+				if !checkNow() {
+					break activeLoop
+				}
+			}
 		}
-		s.mu.Lock()
-		running = s.runningLocked()
-		s.mu.Unlock()
-		if running {
-			s.appendLog("Shadowrocket VPN connected; stopping sing-box to avoid two active TUNs")
-			s.stop()
-		}
+		ticker.Stop()
 	}
 }
 
@@ -431,6 +523,7 @@ func (s *Server) startChecked(expected *exec.Cmd, generation int, guardGeneratio
 		s.dnsStatus = "starting"
 	}
 	s.mu.Unlock()
+	s.notifyConflictMonitor()
 	go s.waitLoop(cmd, done, stdoutLog.Flush, stderrLog.Flush)
 	if guard {
 		if err := s.protectDNS(ctx, dnsCfg, done); err != nil {
@@ -584,6 +677,7 @@ func (s *Server) waitLoop(cmd *exec.Cmd, done chan struct{}, flushes ...func()) 
 		}
 	}
 	close(done)
+	s.notifyConflictMonitor()
 	s.appendLog(fmt.Sprintf("sing-box exited: %v", err))
 	s.mu.Lock()
 	gen := s.restarts
@@ -655,6 +749,7 @@ func (s *Server) stopChecked(expected *exec.Cmd, generation int, guard bool) (st
 	}
 	s.child = nil
 	s.dnsStatus = "off"
+	s.notifyConflictMonitor()
 	return fmt.Sprintf("disconnected (pid %d)", pid), s.restarts
 }
 

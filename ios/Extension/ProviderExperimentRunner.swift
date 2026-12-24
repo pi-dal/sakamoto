@@ -39,6 +39,8 @@ final class ProviderExperimentRunner {
     private(set) var connected = false { didSet { syncConnectionGate() } }
     private var stopped = false { didSet { syncConnectionGate() } }
     private var busy = false { didSet { syncConnectionGate() } }
+    private(set) var isSleeping = false { didSet { syncConnectionGate() } }
+    private var nextWakeDeadline: Date?
     nonisolated let connectionGate: ExperimentConnectionGate
     private var firstLogs = true
     private var roundAt = Date.distantPast
@@ -109,6 +111,7 @@ final class ProviderExperimentRunner {
         monitor = Task { [weak self] in
             for await _ in signals {
                 guard let self, !Task.isCancelled, !self.stopped else { return }
+                guard !self.isSleeping else { continue }
                 let fallbackEligible = self.settings.fallbacks.contains { selector, chain in self.groups.first(where: { $0.tag == selector }).map { chain.contains($0.selected) } ?? false }
                 if !self.connected, let client = self.client {
                     _ = try? await Task.detached { try client.connect() }.value
@@ -132,19 +135,42 @@ final class ProviderExperimentRunner {
         }
     }
 
-    private var observesEvidence: Bool { settings.learningEnabled && !memoryPressure }
+    private var observesEvidence: Bool { settings.learningEnabled && !memoryPressure && !isSleeping }
     private var observationStatus: String {
         settings.learningEnabled && memoryPressure ? "Learning paused under memory pressure; fallback monitoring continues" : "Monitoring while VPN runs"
     }
 
     func pauseForSleep() {
+        guard !isSleeping else { return }
+        isSleeping = true
         probeWake?.cancel()
         probeWake = nil
+        guard !stopped, monitor != nil, attachmentObservesEvidence, let old = client else { return }
+        availability(false)
+        attachClient()
+        Task.detached { try? old.disconnect() }
     }
 
     func resumeFromWake() {
+        guard isSleeping else { return }
+        isSleeping = false
         guard !stopped, monitor != nil else { return }
-        scheduleWake()
+        if observesEvidence != attachmentObservesEvidence, let old = client {
+            availability(false)
+            attachClient()
+            Task.detached { try? old.disconnect() }
+            wakeMonitor()
+            return
+        }
+        guard connected else { wakeMonitor(); return }
+        if let deadline = nextWakeDeadline {
+            let remaining = deadline.timeIntervalSinceNow
+            if remaining > 0.25 {
+                scheduleWake(afterSeconds: remaining)
+                return
+            }
+        }
+        wakeMonitor()
     }
 
     private func attachClient() {
@@ -176,7 +202,7 @@ final class ProviderExperimentRunner {
             connected: connected,
             busy: busy,
             memoryPressure: memoryPressure,
-            stopped: stopped
+            stopped: stopped || isSleeping
         )
     }
 
@@ -197,23 +223,31 @@ final class ProviderExperimentRunner {
         wakeMonitor()
     }
 
-    private func scheduleWake() {
+    private func scheduleWake(afterSeconds overrideSeconds: TimeInterval? = nil) {
         probeWake?.cancel()
-        guard monitorSignal != nil else { return }
+        probeWake = nil
+        guard !isSleeping, !stopped, monitorSignal != nil else { return }
         if connected {
-            guard mode == "rule" else { return }
+            guard mode == "rule" else { nextWakeDeadline = nil; return }
             let eligible = settings.fallbacks.contains { selector, chain in groups.first(where: { $0.tag == selector }).map { chain.contains($0.selected) } ?? false }
-            guard settings.learningEnabled || (settings.fallbackEnabled && eligible) else { return }
+            guard settings.learningEnabled || (settings.fallbackEnabled && eligible) else { nextWakeDeadline = nil; return }
         }
-        let delay = UInt64(schedule.delaySeconds(learning: settings.learningEnabled)) * NSEC_PER_SEC
+        let seconds = max(0, overrideSeconds ?? TimeInterval(schedule.delaySeconds(learning: settings.learningEnabled)))
+        nextWakeDeadline = Date().addingTimeInterval(seconds)
+        let delay = UInt64(seconds * Double(NSEC_PER_SEC))
         probeWake = Task { [weak self] in
             do { try await Task.sleep(nanoseconds: delay) } catch { return }
-            self?.monitorSignal?.yield(())
+            guard let self, !self.isSleeping, !self.stopped else { return }
+            self.nextWakeDeadline = nil
+            self.monitorSignal?.yield(())
         }
     }
 
     private func wakeMonitor() {
         probeWake?.cancel()
+        probeWake = nil
+        guard !isSleeping, !stopped else { return }
+        nextWakeDeadline = nil
         monitorSignal?.yield(())
     }
 
@@ -221,7 +255,7 @@ final class ProviderExperimentRunner {
         guard !stopped, settings.requiresMonitoring else { return }
         generation &+= 1; activeCheck?.cancel()
         healthSince = Int64(Date().timeIntervalSince1970) + 1
-        schedule.reset(); recovery.reset()
+        schedule.reset(); recovery.reset(); nextWakeDeadline = nil
         if recovering {
             operation?.cancel()
             let pending = operation

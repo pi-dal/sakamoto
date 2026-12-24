@@ -19,6 +19,10 @@ func runtimeConfigurationRepair(context.Context, string, bool) (HealthReport, er
 	return HealthReport{State: "unavailable", Summary: "The external service manages configuration recovery."}, errExternalLifecycle
 }
 
+func queryRuntimeInfo(context.Context, string) (string, error) { return "", errExternalLifecycle }
+func parseRecoveryInfoReply(string, string, *config.Config, func(*config.Config, string, func(*config.Config, string) bool) bool) (bool, bool, bool) {
+	return false, false, false
+}
 func runtimeRecoveryStatus(context.Context, string, *config.Config, func(*config.Config, string, func(*config.Config, string) bool) bool) (bool, bool, bool) {
 	return false, false, false
 }

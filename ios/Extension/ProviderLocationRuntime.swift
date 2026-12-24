@@ -12,6 +12,7 @@ final class ProviderLocationRuntime: @unchecked Sendable {
     private var playback: LocationRoutePlayback?
     private var timer: DispatchSourceTimer?
     private var generation: UInt64 = 0
+    private var sleeping = false
 
     var port: Int? { lock.lock(); defer { lock.unlock() }; return proxy.map { Int($0.port()) } }
 
@@ -38,7 +39,7 @@ final class ProviderLocationRuntime: @unchecked Sendable {
                 catch { try? proxy.close(); throw error }
             }
             cancelTimerLocked(); playback = candidate; settings = next; settings?.latitude = value.latitude; settings?.longitude = value.longitude; failure = ""
-            if candidate?.state(now: now) == "Moving" { startTimerLocked(interval: next.route!.intervalSeconds) }
+            if !sleeping, candidate?.state(now: now) == "Moving" { startTimerLocked(interval: next.route!.intervalSeconds) }
         } else {
             lock.lock(); defer { lock.unlock() }
             var fixed = next; fixed.route = nil
@@ -95,6 +96,35 @@ final class ProviderLocationRuntime: @unchecked Sendable {
         if !failure.isEmpty { value.error = failure; if playback != nil { value.routeState = "Error" } }
         return value
     }
+    func pauseForSleep() {
+        lock.lock()
+        defer { lock.unlock() }
+        sleeping = true
+        cancelTimerLocked()
+    }
+
+    func resumeFromWake() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard sleeping else { return }
+        sleeping = false
+        guard let proxy, let playback, var value = settings else { return }
+        let now = LocationRouteClock.now(), point = playback.position(now: now)
+        value.latitude = point.latitude; value.longitude = point.longitude; value.route = nil
+        do {
+            try proxy.apply(value.json())
+            settings?.latitude = value.latitude; settings?.longitude = value.longitude
+            if playback.state(now: now) == "Completed" {
+                try VirtualLocationStore.save(value)
+            } else if playback.state(now: now) == "Moving" {
+                startTimerLocked(interval: playback.route.intervalSeconds)
+            }
+        } catch {
+            self.failure = "Route update failed; stop simulation and retry"
+            value.enabled = false; try? proxy.apply(value.json())
+        }
+    }
+
     func close() {
         lock.lock(); cancelTimerLocked()
         if let playback, var value = settings {

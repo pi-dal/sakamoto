@@ -112,8 +112,8 @@ struct SakamotoApp: App {
             .sakamotoInspector()
             .tint(.primary)
             .toggleStyle(SakamotoSwitchStyle())
-            .onAppear { commanding.setForeground(scenePhase != .background) }
-            .onChange(of: scenePhase) { phase in commanding.setForeground(phase != .background) }
+            .onAppear { commanding.setForeground(scenePhase == .active) }
+            .onChange(of: scenePhase) { phase in commanding.setForeground(phase == .active) }
             .onOpenURL { url in
                 if url.scheme == "sakamoto", url.host == "home" { selectedTab = 0 }
             }
