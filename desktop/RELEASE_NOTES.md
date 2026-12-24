@@ -1,3 +1,17 @@
+# Desktop 0.2.37
+
+This energy-efficiency release eliminates idle polling, subprocess forks,
+unscoped telemetry streams, and redundant UI wakeups across the desktop tray
+client, bundled macOS TUI, supervisor daemon, watcher, and configuration
+generator:
+
+- Parks the root supervisor's VPN conflict monitor with zero timers while disconnected, and gates active `/usr/sbin/scutil --nc list` probes behind `utun*` interface signature changes (with a 5-minute safety refresh) instead of forking every 3 seconds.
+- Backs off healthy watcher probe intervals progressively (`30s → 60s → 120s → 300s`, capped at `60s` while automatic learning is active), suspends background probes in `Direct`/`Global` modes or manual-only selections, parks reconnect loops while the daemon reports disconnected, and replaces 30-second unconditional `networksetup` proxy polling with 5-minute steady verification.
+- Emits an explicit 10-minute `idle_timeout` on generated `RealityAuto` and `OthersAuto` `urltest` groups so `sing-box` stops post-traffic group probing three times sooner.
+- Deduplicates unchanged desktop controller snapshots across status, traffic, group, and probe streams while reusing the active live gRPC client for connection tracking; scopes TUI `Connections` and `Log` streams strictly to the `Data` page and filters intra-region mouse hover motion events.
+
+Routing behavior, recovery policy, and configuration formats are unchanged.
+
 # Desktop 0.2.36
 
 This maintenance release keeps macOS host Tailscale interface binding out of

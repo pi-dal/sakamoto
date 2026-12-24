@@ -35,6 +35,27 @@ activation.
 
 ## Core stability and repair
 
+iOS **0.1.36 (46)** is an energy-efficiency release across the private `Libbox`
+build, PacketTunnel extension, WidgetKit extension, and foreground SwiftUI app.
+The private `libbox` patch removes the 60-second device-sleep auto-unpause timer
+in `CommandServer.Pause()` so `sing-box` stays paused throughout iOS sleep until
+an explicit `wake()` arrives, and wires `oomkiller.Service` to `pause.Manager`
+to freeze 1–10 s memory sampling and 60 s `oom_draft/timeline.jsonl` writes
+while paused. `ProviderExperimentRunner` adds a strict `isSleeping` fence that
+detaches `Connections`/`Log` evidence streams during sleep, blocks background
+`urlTest` probes, and preserves remaining backoff deadlines across brief dark
+wakes; `ProviderLocationRuntime` pauses moving-route timers while sleeping; and
+`SakamotoPacketTunnelProvider` avoids `UserDefaults` writes and redundant
+network-reset triggers on routine `sleep()`/`wake()` transitions (relying on
+`NWPathMonitor` for actual path changes). `SakamotoWidgets` switches from
+60-second polling to exact 121-second freshness-expiry timelines (`.never` when
+disconnected, 15-minute safety reload while running), deduplicates App Group
+`UserDefaults` writes, and bounds `urltest` `idle_timeout` to 10 minutes in
+generated profiles. Foreground status polling in `SakamotoApp`,
+`ExperimentView`, and `LocationSetupGuide` runs only while `scenePhase == .active`
+with `stat`-gated runtime file reads. Routing behavior, recovery policy, and
+native sing-box versions are unchanged.
+
 iOS **0.1.35 (45)** fixes spurious `missing or invalid local conf include`
 failures during **Config → Apply changes**. On-device `mobilegen` source
 validation now walks only the `.conf` include graph reachable from the selected
@@ -112,8 +133,8 @@ including IP changes whose NWPath description remains unchanged. The checked
 `scripts/patch-libbox-network.py` patch is applied to private libbox build copies
 on iOS and Android; unchanged interface snapshots remain deduplicated, while
 address/flag/MTU changes reach the existing network and Tailscale monitors.
-Explicit iOS wake immediately resumes the core; the minute timer remains a
-fallback when the system omits a wake callback.
+Explicit iOS wake immediately resumes the core, while `CommandServer.Pause()`
+remains paused across device sleep without a 60-second auto-unpause timer.
 
 Tailscale status subscriptions retry independently of the shared command channel
 and reject stale callbacks after cancellation. `NoState` is rendered as
