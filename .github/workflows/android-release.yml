@@ -19,6 +19,11 @@ jobs:
     env:
       MISE_ENV: android
     steps:
+      - name: Reclaim runner disk space for NDK and multi-ABI packaging
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/lib/android
+          df -h /
       - uses: actions/checkout@v5
       - uses: jdx/mise-action@v3
         with:
