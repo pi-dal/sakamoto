@@ -35,6 +35,22 @@ activation.
 
 ## Core stability and repair
 
+iOS **0.1.39 (49)** upgrades sync conflict resolution in **Settings → S3 Sync**
+and **Settings → iCloud Sync** with direct per-source file selection (**Use**),
+`O(N)` semantic **Combine**, and structured item-level editors
+(`SyncSourceCombiner`, `ConfStructuredEditorView`, `SyncConflictResolverView`),
+and brings anytime `.conf` editing to **Config → Routing rules → Source rules**
+(`ConfigStore.updateConfSource`). Differently-named `.conf` conflicts (for
+example `conf/imported.conf` on iPhone vs `conf/macOS.conf` on S3) now group
+into one section where users can pick a specific file from a specific source in
+one tap or semantically **Combine** both rule sets—deduplicating identical
+rules, surfacing differing `[General]` / `FINAL` / rule targets as inline
+pickers, and keeping `FINAL` strictly at the end of `[Rule]`. Single-line
+canonical JSON sources (`policy.json`, `subscriptions.json`, `groups.json`) and
+`nodes.txt` likewise support one-tap **Combine** and searchable structured
+toggle/action editors (with pretty-printed raw text/JSON fallback). Recovery
+policy, VPN behavior and native sing-box versions are unchanged.
+
 iOS **0.1.38 (48)** replaces the all-or-nothing conflict confirmation sheet in
 both **Settings → S3 Sync** and **Settings → iCloud Sync** with a unified
 in-app conflict workbench (`SyncConflictResolverView`, `SyncConflictEditing`).
