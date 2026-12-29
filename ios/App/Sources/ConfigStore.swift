@@ -1013,6 +1013,44 @@ final class ConfigStore: ObservableObject {
         saveDraft(try? importedSource?.encoded(), key: Self.importKey)
     }
 
+    func updateConfSource(name: String, content: String) throws {
+        var bundle = sourceBundle
+        guard bundle.files[name] != nil,
+              ICloudSyncPaths.isValidSourceName(name),
+              name.lowercased().hasSuffix(".conf") else {
+            throw TunnelProfile.InvalidProfile("Unknown rule source")
+        }
+        var bridgeError: NSError?
+        MobilecoreValidateSourceFile(name, content, &bridgeError)
+        if let bridgeError {
+            throw TunnelProfile.InvalidProfile(TunnelDiagnostics.sanitized(bridgeError.localizedDescription))
+        }
+        guard bundle.files[name] != content else { return }
+        bundle.files[name] = content
+        if !bundle.mainConf.isEmpty {
+            try ICloudSyncPaths.validateConfGraph(main: bundle.mainConf, files: bundle.files.mapValues { Data($0.utf8) })
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        let raw = String(decoding: try encoder.encode(bundle), as: UTF8.self)
+        var candidate = selectedProfile ?? TunnelProfile(name: "Imported sources", config: "")
+        if name == bundle.mainConf {
+            candidate.remoteConfSource = nil
+        }
+        var validationTarget = TunnelProfile(name: "Sources", config: "", sourceBundleJSON: raw)
+        validationTarget.remoteConfSource = candidate.remoteConfSource
+        _ = try decodeSources(validationTarget)
+        try publishSources(bundle, profile: candidate)
+        if name == bundle.mainConf {
+            let updatedSource = ImportedSource(displaySource: candidate.remoteConfSource ?? name, content: content)
+            importedSource = updatedSource
+            if let encoded = try? updatedSource.encoded() {
+                saveDraft(encoded, key: Self.importKey)
+            }
+        }
+        transition(.modified)
+    }
+
     /// Adopt the whole validated snapshot together, preserving original bytes
     /// for the sync baseline instead of reconstructing unrelated source files.
     func adoptSourceBundle(_ bundle: SourceBundle, receipt: ICloudAdoptionReceipt? = nil) throws {

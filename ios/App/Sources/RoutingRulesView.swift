@@ -45,9 +45,28 @@ struct RoutingRulesView<Overrides: View>: View {
             }
             Section("Source rules") {
                 ForEach(store.confSources, id: \.self) { name in
-                    NavigationLink(name) {
-                        RuleTextView(title: URL(fileURLWithPath: name).lastPathComponent,
-                                     rows: ConfRulePresentation.rows(in: store.sourceBundle.files[name] ?? ""))
+                    NavigationLink {
+                        ConfStructuredEditorView(
+                            fileName: name,
+                            initialDocument: SyncConfDocument.parse(single: store.sourceBundle.files[name] ?? ""),
+                            validateContent: { candidate in
+                                var err: NSError?
+                                MobilecoreValidateSourceFile(name, candidate, &err)
+                                return err.map { TunnelDiagnostics.sanitized($0.localizedDescription) }
+                            },
+                            onSave: { updated in
+                                try store.updateConfSource(name: name, content: updated)
+                            }
+                        )
+                    } label: {
+                        HStack {
+                            Text(name)
+                            Spacer()
+                            Text(SyncSourceCombiner.itemSummary(fileName: name, content: store.sourceBundle.files[name] ?? ""))
+                                .font(.footnote)
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 }
             }

@@ -14,7 +14,7 @@ TUI. Sync uses the selected folder directly, without adding another `sakamoto`
 subdirectory. Access is saved as a security-scoped bookmark; reselect the folder
 if authorization expires. The app checks that the selected folder belongs to iCloud Drive before copying sources. Each directory and profile has a separate conflict baseline.
 An empty device can download `nodes.txt` on first sync. Differing existing local
-and cloud nodes without a shared baseline require a choice. Use **Resolve conflicting files…** to inspect differing blocks per file, keep the iPhone or iCloud copy, or manually edit and validate the merged source text before syncing. A change to either version requires a fresh review.
+and cloud nodes without a shared baseline require a choice. Use **Resolve conflicting files…** to **Use** a specific file from iPhone or iCloud, semantically **Combine** both copies, or toggle and edit individual rules, nodes, policies and subscriptions before syncing. A change to either version requires a fresh review.
 While iCloud transfers files, the app reports the pending downloads or uploads.
 Run Sync now again to check completion. Downloaded files are staged in the
 selected profile. Use Config → Apply changes to use them.

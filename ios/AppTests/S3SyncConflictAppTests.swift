@@ -930,4 +930,126 @@ final class S3SyncConflictAppTests: XCTestCase {
             return XCTFail("Expected iCloud upToDate on follow-up sync, got \(icloud.status.summary)")
         }
     }
+
+    func testS3DifferentlyNamedConfsSupportUseSpecificSourceAndSemanticCombineAll() async throws {
+        try AppServiceSetup.apply()
+        let suite = "sakamoto-s3-combine-use-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let store = ConfigStore(persistence: defaults, keyStore: StubS3KeyStore())
+        defer { cleanupProfiles(of: store) }
+        let vault = StubS3KeyStore()
+        let bucket = InMemoryS3Bucket()
+        let s3 = S3SyncModel(store: store, defaults: defaults, vault: vault, makeRequest: bucket.makeRequest)
+        try configureS3(s3, vault: vault)
+
+        // Build >600-line .conf files with different filenames on iPhone vs S3, plus minified policy.json and nodes.txt.
+        let sharedBulk = (0..<620).map { "DOMAIN-SUFFIX,bulk-\($0).example,PROXY" }.joined(separator: "\n")
+        let iphoneImportedConf = "[General]\ndns-server = 192.0.2.53\n[Rule]\nDOMAIN,iphone-unique.example,PROXY\n\(sharedBulk)\nFINAL,DIRECT\n"
+        let s3MacConf = "[General]\ndns-server = 1.1.1.1\n[Rule]\nDOMAIN,mac-unique.example,PROXY\n\(sharedBulk)\nFINAL,PROXY\n"
+
+        try store.commitNodesSources(NodesSourcesBook(nodes: [nodeA]))
+        try store.commitPolicy(PolicyBook(rules: [StagedPolicyRule(match: "domain:iphone-p.example", action: "direct")]))
+        try store.commitImportedConfFiles(
+            main: "conf/imported.conf",
+            files: ["conf/imported.conf": iphoneImportedConf],
+            source: ImportedSource(displaySource: "Clipboard", content: iphoneImportedConf)
+        )
+
+        var remote1 = SourceBundle()
+        remote1.mainConf = "conf/macOS.conf"
+        remote1.files = [
+            "conf/macOS.conf": s3MacConf,
+            "nodes.txt": nodeB.rawLink + "\n",
+            "policy.json": #"[{"match":"domain:mac-p.example","action":"proxy"}]"#,
+        ]
+        bucket.seed(bundle: remote1, etag: "\"diff-names-1\"")
+
+        s3.syncNow()
+        try await waitForSync(s3)
+        let snap1 = try XCTUnwrap(s3.conflictSnapshot)
+        XCTAssertNotNil(snap1.mainConfConflict)
+
+        // 1. Use specific file `conf/macOS.conf` from S3, while semantically combining nodes.txt & minified policy.json.
+        var useAndCombinePlan = SyncConflictResolutionPlan()
+        useAndCombinePlan.useSpecificConf(name: "conf/macOS.conf", source: .cloud, in: snap1, allowDeletion: true)
+        for nonConf in snap1.nonConfFiles {
+            try useAndCombinePlan.combineSingleFile(nonConf)
+        }
+        XCTAssertNil(s3.validateResolutionPlan(useAndCombinePlan))
+
+        s3.resolveConflict(useAndCombinePlan)
+        try await waitForSync(s3)
+        XCTAssertNil(s3.conflictSnapshot)
+        XCTAssertEqual(store.sourceBundle.mainConf, "conf/macOS.conf")
+        XCTAssertNil(store.sourceBundle.files["conf/imported.conf"])
+        XCTAssertEqual(store.nodesSources.nodes.count, 2)
+        XCTAssertEqual(store.policy.rules.map(\.match), ["domain:iphone-p.example", "domain:mac-p.example"])
+
+        // 2. Now iPhone switches main_conf to `conf/iOS.conf` while S3 switches main_conf to `conf/macOS-v2.conf`, then Combine All!
+        let iosOnlyConf = "[General]\nbypass-system = true\n[Rule]\nDOMAIN,ios-combined.example,DIRECT\nFINAL,DIRECT\n"
+        let macUpdatedConf = "[General]\ndns-server = 1.1.1.1\n[Rule]\nDOMAIN,mac-combined.example,PROXY\nFINAL,PROXY\n"
+        try store.commitImportedConfFiles(
+            main: "conf/iOS.conf",
+            files: ["conf/iOS.conf": iosOnlyConf],
+            source: ImportedSource(displaySource: "iOS.conf", content: iosOnlyConf)
+        )
+        var remote2 = try XCTUnwrap(bucket.remoteBundle)
+        remote2.mainConf = "conf/macOS-v2.conf"
+        remote2.files["conf/macOS-v2.conf"] = macUpdatedConf
+        bucket.seed(bundle: remote2, etag: "\"diff-names-2\"")
+
+        s3.syncNow()
+        try await waitForSync(s3)
+        let snap2 = try XCTUnwrap(s3.conflictSnapshot)
+        XCTAssertEqual(snap2.mainConfConflict?.localMainConf, "conf/iOS.conf")
+        XCTAssertEqual(snap2.mainConfConflict?.remoteMainConf, "conf/macOS-v2.conf")
+
+        var combineAllPlan = SyncConflictResolutionPlan()
+        try combineAllPlan.combineAll(in: snap2, allowDeletion: true)
+        XCTAssertNil(s3.validateResolutionPlan(combineAllPlan))
+
+        s3.resolveConflict(combineAllPlan)
+        try await waitForSync(s3)
+        XCTAssertNil(s3.conflictSnapshot)
+        XCTAssertEqual(store.sourceBundle.mainConf, "conf/macOS-v2.conf")
+        XCTAssertNil(store.sourceBundle.files["conf/iOS.conf"])
+        let mergedConf = try XCTUnwrap(store.sourceBundle.files["conf/macOS-v2.conf"])
+        XCTAssertTrue(mergedConf.contains("DOMAIN,ios-combined.example,DIRECT"))
+        XCTAssertTrue(mergedConf.contains("DOMAIN,mac-combined.example,PROXY"))
+    }
+
+    func testLocalConfSourceStructuredEditingInConfigStore() throws {
+        try AppServiceSetup.apply()
+        let suite = "sakamoto-local-conf-edit-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let store = ConfigStore(persistence: defaults, keyStore: StubS3KeyStore())
+        defer { cleanupProfiles(of: store) }
+
+        let initial = "[General]\ndns-server = 192.0.2.53\n[Rule]\nDOMAIN,old.example,DIRECT\nFINAL,DIRECT\n"
+        try store.commitImport(ImportedSource(displaySource: "local-rules.conf", content: initial))
+        XCTAssertEqual(store.sourceBundle.mainConf, "local-rules.conf")
+
+        var doc = SyncConfDocument.parse(single: try XCTUnwrap(store.sourceBundle.files["local-rules.conf"]))
+        doc.rules[0].isEnabled = false
+        doc.addRule(type: "DOMAIN-SUFFIX", matchValue: "edited.example", target: "PROXY", noResolve: false)
+        doc.finalRule.selectedTarget = "PROXY"
+
+        try store.updateConfSource(name: "local-rules.conf", content: doc.render())
+        let saved = try XCTUnwrap(store.sourceBundle.files["local-rules.conf"])
+        XCTAssertFalse(saved.contains("old.example"))
+        XCTAssertTrue(saved.contains("DOMAIN-SUFFIX,edited.example,PROXY"))
+        XCTAssertTrue(saved.contains("FINAL,PROXY"))
+        XCTAssertEqual(store.importedSource?.content, saved)
+        XCTAssertEqual(store.selectedProfile?.sourcesChanged, true)
+
+        // Malformed .conf must be rejected without mutating saved state.
+        XCTAssertThrowsError(try store.updateConfSource(name: "local-rules.conf", content: "[Rule]\nFINAL,PROXY\nDOMAIN,after-final.example,DIRECT\n"))
+        XCTAssertEqual(store.sourceBundle.files["local-rules.conf"], saved)
+    }
 }
