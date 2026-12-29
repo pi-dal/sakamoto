@@ -1471,6 +1471,126 @@ final class NativeProfileIsolationTests: XCTestCase {
         try Data().write(to: docs.appendingPathComponent("s3-restart"))
     }
 
+    func testS3ConfConflictAndResolutionEndToEnd() async throws {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let endpointFile = docs.appendingPathComponent("s3-endpoint")
+        guard FileManager.default.fileExists(atPath: endpointFile.path) else {
+            XCTFail("Run scripts/check-ios-s3-profile.py; fixture S3 endpoint was not installed")
+            return
+        }
+        try AppServiceSetup.apply()
+        let suite = "fixture.s3-conf-conflict"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let vault = TailscaleKeychainStore(account: suite)
+        try vault.deleteAuthKey()
+        defer { try? vault.deleteAuthKey() }
+
+        let store = ConfigStore(persistence: defaults, keyStore: TailscaleKeychainStore(account: suite + ".tunnel"))
+        let page = S3SyncModel(store: store, defaults: defaults, vault: vault)
+        func waitUntil(_ condition: () -> Bool) async throws {
+            for _ in 0..<400 {
+                if condition() { return }
+                try await Task.sleep(nanoseconds: 50_000_000)
+            }
+            throw AppSetupError("S3 conf conflict fixture timed out: \(page.notice)")
+        }
+
+        try store.installProfile(TunnelProfile.decodePackage(Data(contentsOf: docs.appendingPathComponent("groups.sakamoto"))))
+        page.settings.enabled = true
+        page.settings.endpoint = try String(contentsOf: endpointFile, encoding: .utf8)
+        page.settings.region = "us-east-1"
+        page.settings.bucket = "fixture"
+        page.settings.prefix = "conf-conflict"
+        let creds = S3SyncCredentials(accessKey: "fixture", secretKey: "fixture")
+        XCTAssertNotNil(page.beginCredentialEdit())
+        XCTAssertTrue(page.saveSettings(credentials: creds), page.notice)
+
+        // 1. Upload initial unprefixed profile conf to S3.
+        page.syncNow()
+        try await waitUntil { !page.syncing }
+        XCTAssertEqual(page.notice, "Synced 0 source files; uploaded changes")
+
+        // 2. Import conf/imported.conf + nested include while old unprefixed conf remains in sourceBundle.
+        let importedBase = "[General]\ndns-server = 192.0.2.53\ninclude = nested/leaf.conf\n[Rule]\nFINAL,DIRECT\n"
+        let importedLeaf = "[Rule]\nDOMAIN,leaf.example,PROXY\n"
+        try store.commitImportedConfFiles(
+            main: "conf/imported.conf",
+            files: [
+                "conf/imported.conf": importedBase,
+                "conf/nested/leaf.conf": importedLeaf,
+            ],
+            source: ImportedSource(displaySource: "Clipboard", content: importedBase)
+        )
+        page.syncNow()
+        try await waitUntil { !page.syncing }
+        XCTAssertEqual(page.notice, "Synced 0 source files; uploaded changes")
+        XCTAssertTrue(page.conflictNames.isEmpty)
+
+        // 3. Advance remote conf/imported.conf on server and edit locally -> real conflict over TLS + SigV4.
+        try Data("cloud-v1".utf8).write(to: docs.appendingPathComponent("s3-conf-mutate-1"))
+        let deviceV1 = "[General]\ndns-server = 192.0.2.53\ninclude = nested/leaf.conf\n[Rule]\nDOMAIN,device-v1.example,PROXY\nFINAL,DIRECT\n"
+        try store.commitImportedConfFiles(
+            main: "conf/imported.conf",
+            files: [
+                "conf/imported.conf": deviceV1,
+                "conf/nested/leaf.conf": importedLeaf,
+            ],
+            source: ImportedSource(displaySource: "Clipboard", content: deviceV1)
+        )
+        page.syncNow()
+        try await waitUntil { !page.syncing }
+        XCTAssertEqual(page.conflictNames, ["conf/imported.conf"])
+        XCTAssertTrue(page.notice.contains("sync conflict: both copies changed: conf/imported.conf"), page.notice)
+
+        // 4. Advance remote ETag again before applying .useDevice -> stale ETag must be rejected without PUT.
+        try Data("cloud-v2".utf8).write(to: docs.appendingPathComponent("s3-conf-mutate-2"))
+        page.syncNow(conflictChoice: .useDevice)
+        try await waitUntil { !page.syncing }
+        XCTAssertEqual(page.conflictNames, ["conf/imported.conf"])
+        XCTAssertTrue(page.notice.contains("changed since your last review"), page.notice)
+
+        // 5. Resolve fresh review with .useDevice -> conditional If-Match PUT uploads deviceV1.
+        page.syncNow(conflictChoice: .useDevice)
+        try await waitUntil { !page.syncing }
+        XCTAssertTrue(page.conflictNames.isEmpty)
+        XCTAssertEqual(page.notice, "Synced 0 source files; uploaded changes")
+
+        // 6. Trigger another conflict and resolve with .useCloud -> adopts server copy with 0 PUTs.
+        try Data("cloud-v3".utf8).write(to: docs.appendingPathComponent("s3-conf-mutate-3"))
+        let deviceV2 = "[General]\ndns-server = 192.0.2.53\ninclude = nested/leaf.conf\n[Rule]\nDOMAIN,device-v2.example,PROXY\nFINAL,DIRECT\n"
+        try store.commitImportedConfFiles(
+            main: "conf/imported.conf",
+            files: [
+                "conf/imported.conf": deviceV2,
+                "conf/nested/leaf.conf": importedLeaf,
+            ],
+            source: ImportedSource(displaySource: "Clipboard", content: deviceV2)
+        )
+        page.syncNow()
+        try await waitUntil { !page.syncing }
+        XCTAssertEqual(page.conflictNames, ["conf/imported.conf"])
+        page.syncNow(conflictChoice: .useCloud)
+        try await waitUntil { !page.syncing }
+        XCTAssertTrue(page.conflictNames.isEmpty)
+        XCTAssertEqual(page.notice, "Synced 1 source files")
+        XCTAssertTrue((store.sourceBundle.files["conf/imported.conf"] ?? "").contains("cloud-v3.example"))
+
+        // 7. Device-local rule conf (includeConf = false) keeps local conf separate from remote conf/server.conf.
+        page.settings.prefix = "conf-local"
+        page.settings.includeConf = false
+        XCTAssertTrue(page.saveSettings(), page.notice)
+        let localOnlyConf = "[General]\ndns-server = 192.0.2.53\n[Rule]\nDOMAIN,local-only.example,PROXY\nFINAL,DIRECT\n"
+        try store.commitImport(ImportedSource(displaySource: "local-only.conf", content: localOnlyConf))
+        page.syncNow()
+        try await waitUntil { !page.syncing }
+        XCTAssertTrue(page.notice.hasPrefix("Synced "), page.notice)
+        XCTAssertTrue(page.conflictNames.isEmpty)
+        XCTAssertEqual(store.sourceBundle.mainConf, "local-only.conf")
+        XCTAssertEqual(store.sourceBundle.files["local-only.conf"], localOnlyConf)
+    }
+
     func testSOCKSGroupLifecycle() async throws {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let file = docs.appendingPathComponent("socks-groups.sakamoto")

@@ -62,7 +62,7 @@ Generated `config.json`, `sakamoto.yaml`, API/S3/Tailscale credentials, logs, so
 
 ### Device-local rule conf
 
-Nodes, policies, subscriptions and group exclusions are meant to be shared. A rule conf is often platform-specific (for example `macOS.conf`). Set `s3.include_conf: false` (TUI: **Share rule conf via S3**; desktop: **Cloud sync → Share rule conf via S3**) to keep it on this device:
+Nodes, policies, subscriptions and group exclusions are meant to be shared. A rule conf is often platform-specific (for example `macOS.conf`). Set `s3.include_conf: false` (TUI: **Share rule conf via S3**; desktop: **Cloud sync → Share rule conf via S3**; iOS: **Settings → S3 Sync → Share rule conf via S3**) to keep it on this device:
 
 - this device never uploads its conf and never downloads or switches to another device's conf;
 - conf files other devices published stay in the bucket unchanged;
@@ -74,7 +74,7 @@ A device records hashes only after adopting a successful merge. If one side chan
 
 Android reuses the previous synchronization snapshot only for the same imported configuration, selected source and S3 destination. After upgrading from an unscoped cache, the first sync rebuilds its upload from the active sources. If validation reports a missing relative include, restore the complete local source graph before retrying. An HTTPS configuration source stays under the control of the URL importer.
 
-Changing endpoint/bucket/prefix starts a new baseline. Copy the desired source data manually to resolve a conflict, then retry; removing sync state alone does not make divergent copies safe to overwrite. Edits made while a network request is running cause adoption to stop and require a retry.
+Changing endpoint/bucket/prefix starts a new baseline. On iOS, use **Resolve conflicting files…** in **Settings → S3 Sync** to keep either the device copies or the S3 copies for the conflicting items (protected against concurrent remote ETag or local edits); on the CLI/desktop, copy the desired source data manually to resolve a conflict, then retry. Removing sync state alone does not make divergent copies safe to overwrite. Edits made while a network request is running cause adoption to stop and require a retry.
 
 Source bundles can contain proxy credentials and subscription access tokens. Use a private bucket and narrowly scoped credentials. TLS protects transport; this feature does not add application-layer encryption to the bucket object.
 

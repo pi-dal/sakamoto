@@ -201,8 +201,20 @@ func request(ctx context.Context, client *http.Client, method string, u *url.URL
 // merged sources have been adopted locally. Conditional writes prevent lost
 // remote edits; redirects are disabled so signed credentials never follow them.
 func Sync(ctx context.Context, s Settings, c Credentials, local Bundle, base Baseline, client *http.Client) (Result, error) {
+	return SyncResolved(ctx, s, c, local, base, ChoiceNone, "", client)
+}
+
+// SyncResolved applies a user-confirmed conflict choice only when the remote S3
+// object's ETag still matches reviewedETag. If the remote object changed after
+// review, no write occurs and the updated conflict is returned.
+func SyncResolved(ctx context.Context, s Settings, c Credentials, local Bundle, base Baseline, choice ConflictChoice, reviewedETag string, client *http.Client) (Result, error) {
 	if !s.Enabled {
 		return Result{}, errors.New("S3 sync is disabled")
+	}
+	if choice != ChoiceNone {
+		if (choice != ChoiceUseDevice && choice != ChoiceUseCloud) || reviewedETag == "" {
+			return Result{}, errors.New("invalid S3 conflict resolution request")
+		}
 	}
 	u, err := s.ObjectURL()
 	if err != nil {
@@ -229,10 +241,12 @@ func Sync(ctx context.Context, s Settings, c Credentials, local Bundle, base Bas
 		return Result{}, err
 	}
 	remote := Bundle{Version: 1, Files: map[string]string{}}
+	observedETag := AbsentETag
 	if exists {
 		if etag == "" {
 			return Result{}, errors.New("S3 object has no ETag; safe sync requires conditional writes")
 		}
+		observedETag = etag
 		remote, err = Decode(string(raw))
 		if err != nil {
 			return Result{}, err
@@ -245,8 +259,24 @@ func Sync(ctx context.Context, s Settings, c Credentials, local Bundle, base Bas
 	if !s.ConfIncluded() {
 		local, base = withConf(local, remote), withoutConfBaseline(base)
 	}
-	merged, downloads, err := Merge(local, remote, base)
+	if choice != ChoiceNone && observedETag != reviewedETag {
+		_, _, staleErr := MergeWithChoice(local, remote, base, ChoiceNone)
+		var conflictErr *ConflictError
+		if errors.As(staleErr, &conflictErr) {
+			conflictErr.ETag = observedETag
+			return Result{}, conflictErr
+		}
+		if staleErr != nil {
+			return Result{}, staleErr
+		}
+		return Result{}, errors.New("sync conflict: remote bundle changed during sync; retry")
+	}
+	merged, downloads, err := MergeWithChoice(local, remote, base, choice)
 	if err != nil {
+		var conflictErr *ConflictError
+		if errors.As(err, &conflictErr) {
+			conflictErr.ETag = observedETag
+		}
 		return Result{}, err
 	}
 	result := Result{Bundle: merged, Baseline: baseline(merged, target), Downloads: downloads}
@@ -258,7 +288,10 @@ func Sync(ctx context.Context, s Settings, c Credentials, local Bundle, base Bas
 		return Result{}, errors.New("encoded S3 source bundle exceeds 32 MiB")
 	}
 	previous, _ := json.Marshal(remote)
-	if !bytes.Equal(next, previous) {
+	if !exists || !bytes.Equal(next, previous) {
+		if !exists && len(merged.Files) == 0 && merged.MainConf == "" {
+			return result, nil
+		}
 		if _, _, _, err = request(ctx, &safe, "PUT", u, next, c, s.Region, etag); err != nil {
 			return Result{}, err
 		}

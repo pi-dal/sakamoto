@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"sync"
 	"time"
 
 	"github.com/pi-dal/sakamoto/pkg/sourcesync"
@@ -29,8 +31,12 @@ func SyncSourcesS3JSON(settings, credentials, local, baseline string) (string, e
 
 // S3SyncRequest binds the caller's lifetime to both signed HTTP requests.
 type S3SyncRequest struct {
-	ctx    context.Context
-	cancel context.CancelFunc
+	ctx           context.Context
+	cancel        context.CancelFunc
+	client        *http.Client
+	mu            sync.Mutex
+	conflictETag  string
+	conflictNames string
 }
 
 func NewS3SyncRequest() *S3SyncRequest {
@@ -40,8 +46,36 @@ func NewS3SyncRequest() *S3SyncRequest {
 
 func (r *S3SyncRequest) Cancel() { r.cancel() }
 
+func (r *S3SyncRequest) ConflictETag() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.conflictETag
+}
+
+func (r *S3SyncRequest) ConflictNamesJSON() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.conflictNames
+}
+
 func (r *S3SyncRequest) Run(settings, credentials, local, baseline string) (string, error) {
+	return r.run(settings, credentials, local, baseline, sourcesync.ChoiceNone, "")
+}
+
+func (r *S3SyncRequest) RunWithChoice(settings, credentials, local, baseline, choice, reviewedETag string) (string, error) {
+	parsed := sourcesync.ConflictChoice(choice)
+	if parsed != sourcesync.ChoiceUseDevice && parsed != sourcesync.ChoiceUseCloud {
+		return "", errors.New("invalid S3 conflict resolution choice")
+	}
+	return r.run(settings, credentials, local, baseline, parsed, reviewedETag)
+}
+
+func (r *S3SyncRequest) run(settings, credentials, local, baseline string, choice sourcesync.ConflictChoice, reviewedETag string) (string, error) {
 	defer r.Cancel()
+	r.mu.Lock()
+	r.conflictETag = ""
+	r.conflictNames = ""
+	r.mu.Unlock()
 	var s sourcesync.Settings
 	var c sourcesync.Credentials
 	var base sourcesync.Baseline
@@ -55,8 +89,16 @@ func (r *S3SyncRequest) Run(settings, credentials, local, baseline string) (stri
 	if err != nil {
 		return "", err
 	}
-	result, err := sourcesync.Sync(r.ctx, s, c, bundle, base, nil)
+	result, err := sourcesync.SyncResolved(r.ctx, s, c, bundle, base, choice, reviewedETag, r.client)
 	if err != nil {
+		var conflictErr *sourcesync.ConflictError
+		if errors.As(err, &conflictErr) {
+			namesJSON, _ := json.Marshal(conflictErr.Conflicts)
+			r.mu.Lock()
+			r.conflictETag = conflictErr.ETag
+			r.conflictNames = string(namesJSON)
+			r.mu.Unlock()
+		}
 		return "", err
 	}
 	raw, err := json.Marshal(result)

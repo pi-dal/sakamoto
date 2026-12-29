@@ -37,6 +37,26 @@ type Baseline struct {
 	MainConf string            `json:"main_conf,omitempty"`
 }
 
+type ConflictChoice string
+
+const (
+	ChoiceNone      ConflictChoice = ""
+	ChoiceUseDevice ConflictChoice = "use_device"
+	ChoiceUseCloud  ConflictChoice = "use_cloud"
+	AbsentETag                     = "*"
+)
+
+// ConflictError carries the reviewed remote ETag and every conflicting source
+// name so mobile clients can resolve reviewed conflicts conditionally without
+// overwriting concurrent edits.
+type ConflictError struct {
+	Message   string
+	ETag      string
+	Conflicts []string
+}
+
+func (e *ConflictError) Error() string { return e.Message }
+
 func ValidName(name string) bool {
 	if name == "nodes.txt" || name == "policy.json" || name == "subscriptions.json" || name == GroupsFile {
 		return true
@@ -219,6 +239,15 @@ func baseline(b Bundle, target string) Baseline {
 // Merge is a three-way merge per source. Unknown differing copies and deletions
 // are conflicts; no timestamps or device clocks decide which copy wins.
 func Merge(local, remote Bundle, base Baseline) (Bundle, []string, error) {
+	return MergeWithChoice(local, remote, base, ChoiceNone)
+}
+
+// MergeWithChoice resolves only conflicting items according to choice while
+// still merging non-conflicting one-sided updates normally.
+func MergeWithChoice(local, remote Bundle, base Baseline, choice ConflictChoice) (Bundle, []string, error) {
+	if choice != ChoiceNone && choice != ChoiceUseDevice && choice != ChoiceUseCloud {
+		return Bundle{}, nil, errors.New("invalid conflict resolution choice")
+	}
 	merged := Bundle{Version: 1, Files: map[string]string{}}
 	names := map[string]bool{}
 	for n := range local.Files {
@@ -236,6 +265,18 @@ func Merge(local, remote Bundle, base Baseline) (Bundle, []string, error) {
 		ordered = append(ordered, n)
 	}
 	sort.Strings(ordered)
+	var firstMessage string
+	conflictSet := map[string]bool{}
+	recordConflict := func(msg string, items ...string) {
+		if firstMessage == "" {
+			firstMessage = msg
+		}
+		for _, item := range items {
+			if item != "" {
+				conflictSet[item] = true
+			}
+		}
+	}
 	for _, name := range ordered {
 		l, le := local.Files[name]
 		r, re := remote.Files[name]
@@ -244,18 +285,35 @@ func Merge(local, remote Bundle, base Baseline) (Bundle, []string, error) {
 		case le && re && l == r:
 			merged.Files[name] = l
 		case !le && !re:
-			if known {
-				return Bundle{}, nil, fmt.Errorf("sync conflict: source removed: %s", name)
+			if known && choice == ChoiceNone {
+				recordConflict(fmt.Sprintf("sync conflict: source removed: %s", name), name)
 			}
 		case !le && re:
 			if known {
-				return Bundle{}, nil, fmt.Errorf("sync conflict: local source removed: %s", name)
+				switch choice {
+				case ChoiceNone:
+					recordConflict(fmt.Sprintf("sync conflict: local source removed: %s", name), name)
+				case ChoiceUseCloud:
+					merged.Files[name] = r
+					downloads = append(downloads, name)
+				case ChoiceUseDevice:
+					// Keep local deletion.
+				}
+				continue
 			}
 			merged.Files[name] = r
 			downloads = append(downloads, name)
 		case le && !re:
 			if known {
-				return Bundle{}, nil, fmt.Errorf("sync conflict: remote source removed: %s", name)
+				switch choice {
+				case ChoiceNone:
+					recordConflict(fmt.Sprintf("sync conflict: remote source removed: %s", name), name)
+				case ChoiceUseDevice:
+					merged.Files[name] = l
+				case ChoiceUseCloud:
+					// Keep remote deletion.
+				}
+				continue
 			}
 			merged.Files[name] = l
 		case known && Hash(l) == prev:
@@ -264,7 +322,15 @@ func Merge(local, remote Bundle, base Baseline) (Bundle, []string, error) {
 		case known && Hash(r) == prev:
 			merged.Files[name] = l
 		default:
-			return Bundle{}, nil, fmt.Errorf("sync conflict: both copies changed: %s", name)
+			switch choice {
+			case ChoiceNone:
+				recordConflict(fmt.Sprintf("sync conflict: both copies changed: %s", name), name)
+			case ChoiceUseCloud:
+				merged.Files[name] = r
+				downloads = append(downloads, name)
+			case ChoiceUseDevice:
+				merged.Files[name] = l
+			}
 		}
 	}
 	switch {
@@ -279,10 +345,50 @@ func Merge(local, remote Bundle, base Baseline) (Bundle, []string, error) {
 	case base.MainConf == remote.MainConf:
 		merged.MainConf = local.MainConf
 	default:
-		return Bundle{}, nil, errors.New("sync conflict: main conf changed on both devices")
+		switch choice {
+		case ChoiceNone:
+			recordConflict("sync conflict: main conf changed on both devices", local.MainConf, remote.MainConf)
+		case ChoiceUseCloud:
+			merged = withConf(merged, remote)
+			downloads = replaceConfDownloads(downloads, local, remote)
+		case ChoiceUseDevice:
+			merged = withConf(merged, local)
+			downloads = stripConfDownloads(downloads)
+		}
+	}
+	if firstMessage != "" {
+		conflicts := make([]string, 0, len(conflictSet))
+		for item := range conflictSet {
+			conflicts = append(conflicts, item)
+		}
+		sort.Strings(conflicts)
+		return Bundle{}, nil, &ConflictError{Message: firstMessage, Conflicts: conflicts}
 	}
 	if err := merged.Validate(); err != nil {
 		return Bundle{}, nil, err
 	}
 	return merged, downloads, nil
+}
+
+func stripConfDownloads(downloads []string) []string {
+	var out []string
+	for _, name := range downloads {
+		if !strings.HasPrefix(name, "conf/") {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+func replaceConfDownloads(downloads []string, local, remote Bundle) []string {
+	out := stripConfDownloads(downloads)
+	for name, body := range remote.Files {
+		if strings.HasPrefix(name, "conf/") {
+			if localBody, ok := local.Files[name]; !ok || localBody != body {
+				out = append(out, name)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
 }

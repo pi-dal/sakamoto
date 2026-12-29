@@ -12,6 +12,8 @@ public struct TunnelProfile: Codable, Equatable, Identifiable, Sendable {
     public var importedAt: Date
     public var sourcesChanged: Bool = false
     public var sourceBundleJSON: String?
+    /// Masked HTTPS origin when the active rule conf is owned by the URL importer.
+    public var remoteConfSource: String?
     /// Last source adoption committed on this device, keyed by sync directory scope.
     public var iCloudAdoptedBatches: [String: UUID]?
     public var pendingApply: Bool? = true

@@ -5,6 +5,7 @@ struct S3SettingsView: View {
     @ObservedObject var model: S3SyncModel
     @State private var confirmEnable = false
     @State private var showCredentials = false
+    @State private var resolveSyncConflict = false
     @State private var draft = S3SyncCredentials()
 
     var body: some View {
@@ -24,10 +25,18 @@ struct S3SettingsView: View {
                     .textInputAutocapitalization(.never).autocorrectionDisabled()
                 TextField("Path prefix", text: $model.settings.prefix)
                     .textInputAutocapitalization(.never).autocorrectionDisabled()
+                Toggle("Share rule conf via S3", isOn: Binding(
+                    get: { model.settings.confIncluded },
+                    set: { model.settings.includeConf = $0 ? nil : false }
+                ))
                 Button("Save settings") { model.saveSettings() }
                     .disabled(model.syncing)
             } header: { Text("Sync sources") } footer: {
-                Text("Only configuration sources sync. Downloaded changes require Apply & Reconnect. Conflicting edits are kept for review.")
+                if model.isActiveConfURLManaged {
+                    Text("Only configuration sources sync. Your active HTTPS rule URL stays managed by the URL importer on this device. Downloaded changes require Apply & Reconnect.")
+                } else {
+                    Text("Only configuration sources sync. Turn off rule conf sharing to keep a platform-specific .conf on this device. Downloaded changes require Apply & Reconnect.")
+                }
             }
             Section {
                 Button("Edit credentials…") {
@@ -40,10 +49,32 @@ struct S3SettingsView: View {
                 Text("Credentials are encrypted in Keychain, never uploaded with sources and masked until you choose to edit them.")
             }
             Section("Actions") {
-                Button("Sync now") { model.syncNow() }
-                    .disabled(model.syncing || !model.settings.enabled)
-                if model.syncing { ProgressView() }
-                Text(model.notice).font(.footnote).foregroundStyle(.secondary)
+                Button {
+                    model.syncNow()
+                } label: {
+                    HStack {
+                        Text("Sync now")
+                        if model.syncing { Spacer(); ProgressView() }
+                    }
+                }
+                .disabled(model.syncing || !model.settings.enabled)
+                if !model.conflictNames.isEmpty {
+                    Text("Conflict — not overwritten: " + model.conflictNames.joined(separator: ", "))
+                        .font(.footnote)
+                        .foregroundStyle(.primary)
+                    Button("Resolve conflicting files…") { resolveSyncConflict = true }
+                        .disabled(model.syncing || !model.settings.enabled)
+                        .confirmationDialog("Which copies do you want to keep?", isPresented: $resolveSyncConflict, titleVisibility: .visible) {
+                            Button("Replace device copies with S3 copies", role: .destructive) { model.syncNow(conflictChoice: .useCloud) }
+                            Button("Replace S3 copies with device copies", role: .destructive) { model.syncNow(conflictChoice: .useDevice) }
+                            Button("Cancel", role: .cancel) {}
+                        } message: {
+                            Text("This choice applies to: " + model.conflictNames.joined(separator: ", "))
+                        }
+                }
+                Text(model.notice)
+                    .font(.footnote)
+                    .foregroundStyle(model.hasConflict ? Color.primary : Color.secondary)
             }
         }
         .navigationTitle("S3 Sync")

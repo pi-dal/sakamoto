@@ -186,6 +186,9 @@ final class ConfigStore: ObservableObject {
             if !bundle.files.isEmpty {
                 legacy.sourceBundleJSON = (try? JSONEncoder().encode(bundle)).map { String(decoding: $0, as: UTF8.self) }
             }
+            if let display = importedSource?.displaySource, ICloudSyncModel.isRemoteURL(display) {
+                legacy.remoteConfSource = SecretMasking.maskSource(display)
+            }
             legacy.adoptCheckedRouteSource()
             pendingLegacyProfile = legacy
             do { try finishLegacyMigration() }
@@ -519,7 +522,13 @@ final class ConfigStore: ObservableObject {
             var error: NSError?
             _ = MobilecoreParseConfContentJSON(content, &error)
             if let error { throw error }
-            imported = ImportedSource(displaySource: bundle.mainConf, content: content)
+            let display: String
+            if let remote = profile.remoteConfSource, ICloudSyncModel.isRemoteURL(remote) {
+                display = SecretMasking.maskSource(remote)
+            } else {
+                display = bundle.mainConf
+            }
+            imported = ImportedSource(displaySource: display, content: content)
         }
         let groups = try bundle.files[AutomaticGroupSources.fileName].map { try AutomaticGroupSources.decode(Data($0.utf8)) }
         return ProfileSources(nodes: NodesSourcesBook(nodes: nodes, subscriptions: subscriptions.map { StagedSubscription(name: $0.name, url: $0.url, format: $0.format) }), policy: PolicyBook(rules: rules.map { StagedPolicyRule(match: $0.match, action: $0.action) }), imported: imported, groups: groups)
@@ -980,24 +989,43 @@ final class ConfigStore: ObservableObject {
         return includingLegacyGroupSources(bundle)
     }
 
+    var isRemoteConfSource: Bool {
+        if let remote = selectedProfile?.remoteConfSource, ICloudSyncModel.isRemoteURL(remote) {
+            return true
+        }
+        if let display = importedSource?.displaySource, ICloudSyncModel.isRemoteURL(display) {
+            return true
+        }
+        return false
+    }
+
     var confSources: [String] { sourceBundle.files.keys.filter { $0.lowercased().hasSuffix(".conf") }.sorted() }
     func selectConfSource(_ name: String) throws {
         var bundle = sourceBundle
         guard let body = bundle.files[name], ICloudSyncPaths.isValidSourceName(name) else { throw TunnelProfile.InvalidProfile("Unknown rule source") }
         try ICloudSyncPaths.validateConfGraph(main: name, files: bundle.files.mapValues { Data($0.utf8) })
+        var candidate = selectedProfile ?? TunnelProfile(name: "Imported sources", config: "")
+        if name != bundle.mainConf { candidate.remoteConfSource = nil }
         bundle.mainConf = name
-        try publishSources(bundle)
-        importedSource = ImportedSource(displaySource: name, content: body)
+        try publishSources(bundle, profile: candidate)
+        let display = candidate.remoteConfSource ?? name
+        importedSource = ImportedSource(displaySource: display, content: body)
         saveDraft(try? importedSource?.encoded(), key: Self.importKey)
     }
 
     /// Adopt the whole validated snapshot together, preserving original bytes
     /// for the sync baseline instead of reconstructing unrelated source files.
     func adoptSourceBundle(_ bundle: SourceBundle, receipt: ICloudAdoptionReceipt? = nil) throws {
-        let raw = String(decoding: try JSONEncoder().encode(bundle), as: UTF8.self)
-        let decoded = try decodeSources(TunnelProfile(name: "Sources", config: "", sourceBundleJSON: raw))
+        let currentBundle = sourceBundle
         let original = selectedProfile ?? TunnelProfile(name: "Imported sources", config: "")
         var candidate = original
+        if bundle.mainConf.isEmpty || bundle.mainConf != currentBundle.mainConf || bundle.files[bundle.mainConf] != currentBundle.files[currentBundle.mainConf] {
+            candidate.remoteConfSource = nil
+        }
+        let raw = String(decoding: try JSONEncoder().encode(bundle), as: UTF8.self)
+        var decodeManifest = TunnelProfile(name: "Sources", config: "", sourceBundleJSON: raw)
+        decodeManifest.remoteConfSource = candidate.remoteConfSource
+        let decoded = try decodeSources(decodeManifest)
         if let receipt {
             var batches = original.iCloudAdoptedBatches ?? [:]
             batches[receipt.scope] = receipt.batch
@@ -1008,7 +1036,7 @@ final class ConfigStore: ObservableObject {
         }
         let encoder = JSONEncoder(); encoder.outputFormatting = .sortedKeys
         let canonical = try encoder.encode(bundle)
-        let changed = try encoder.encode(sourceBundle) != canonical || candidate.proxyGroups != original.proxyGroups
+        let changed = try encoder.encode(currentBundle) != canonical || candidate.proxyGroups != original.proxyGroups
         candidate.sourceBundleJSON = String(decoding: canonical, as: UTF8.self)
         if changed { candidate.sourcesChanged = true }
         try publishSelected(candidate)
@@ -1026,7 +1054,13 @@ final class ConfigStore: ObservableObject {
     }
 
     func ensureSourceProfile() throws {
-        if selectedProfile == nil { try publishSources(sourceBundle) }
+        if selectedProfile == nil {
+            var candidate = TunnelProfile(name: "Imported sources", config: "")
+            if let display = importedSource?.displaySource, ICloudSyncModel.isRemoteURL(display) {
+                candidate.remoteConfSource = SecretMasking.maskSource(display)
+            }
+            try publishSources(sourceBundle, profile: candidate)
+        }
     }
 
     /// Save a new config (Config editor draft or a validated Settings/
@@ -1094,7 +1128,10 @@ final class ConfigStore: ObservableObject {
         let encoder = JSONEncoder(); encoder.outputFormatting = .sortedKeys
         if nodesSources.nodesText != normalizedBook.nodesText { bundle.files["nodes.txt"] = normalizedBook.nodesText }
         let subscriptions = normalizedBook.subscriptions.map { SyncSubscription(name: $0.name, url: $0.url, format: $0.format) }
-        bundle.files["subscriptions.json"] = String(decoding: try encoder.encode(subscriptions), as: UTF8.self)
+        let subscriptionsChanged = nodesSources.subscriptions.map({ [$0.name, $0.url, $0.format] }) != normalizedBook.subscriptions.map({ [$0.name, $0.url, $0.format] })
+        if subscriptionsChanged || (!subscriptions.isEmpty && bundle.files["subscriptions.json"] == nil) {
+            bundle.files["subscriptions.json"] = String(decoding: try encoder.encode(subscriptions), as: UTF8.self)
+        }
         try publishSources(bundle, profile: candidate)
         nodesSources = normalizedBook
         saveDraft(try? normalizedBook.encoded(), key: Self.nodesSourcesKey)
@@ -1128,12 +1165,20 @@ final class ConfigStore: ObservableObject {
         }
         let encoder = JSONEncoder(); encoder.outputFormatting = .sortedKeys
         let raw = String(decoding: try encoder.encode(bundle), as: UTF8.self)
+        var candidate = selectedProfile ?? TunnelProfile(name: "Imported sources", config: "")
+        if ICloudSyncModel.isRemoteURL(source.displaySource) {
+            candidate.remoteConfSource = SecretMasking.maskSource(source.displaySource)
+        } else {
+            candidate.remoteConfSource = nil
+        }
         do {
-            _ = try decodeSources(TunnelProfile(name: "Sources", config: "", sourceBundleJSON: raw))
+            var validationTarget = TunnelProfile(name: "Sources", config: "", sourceBundleJSON: raw)
+            validationTarget.remoteConfSource = candidate.remoteConfSource
+            _ = try decodeSources(validationTarget)
         } catch let syncError as ICloudSyncError {
             throw TunnelProfile.InvalidProfile(SecretMasking.maskSource(ICloudSyncStore.describe(syncError)))
         }
-        try publishSources(bundle)
+        try publishSources(bundle, profile: candidate)
         importedSource = source
         if let data = try? source.encoded() {
             saveDraft(data, key: Self.importKey)
