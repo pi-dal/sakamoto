@@ -35,6 +35,22 @@ activation.
 
 ## Core stability and repair
 
+iOS **0.1.38 (48)** replaces the all-or-nothing conflict confirmation sheet in
+both **Settings → S3 Sync** and **Settings → iCloud Sync** with a unified
+in-app conflict workbench (`SyncConflictResolverView`, `SyncConflictEditing`).
+When divergent edits occur, Go (`sourcesync`, `mobilecore`) and `ICloudSyncStore`
+expose both device and cloud file contents (plus `main_conf` conflicts for S3),
+letting **Resolve conflicting files…** prefill batch choices or resolve each
+conflicting file independently: users can compare differing blocks with
+collapsed unchanged context (**Compare Blocks** — picking `iPhone`, `S3`/`iCloud`,
+or `Both` per hunk) or edit the full monospaced source text (**Edit Text** across
+`conf/*.conf`, `nodes.txt`, `policy.json`, `subscriptions.json` and
+`groups.json`) with inline parser and relative-include validation before
+committing conditionally under `If-Match` / digest guards. Non-conflicting
+updates on either side remain preserved, and transient errors retain draft edits
+in the sheet without overwriting. Recovery policy, VPN behavior and native
+sing-box versions are unchanged.
+
 iOS **0.1.37 (47)** resolves S3 `.conf` synchronization conflicts and adds
 device-local rule controls and in-app conflict recovery under **Settings → S3
 Sync**. `S3SyncModel` now normalizes `.conf` bundle paths per entry instead of
