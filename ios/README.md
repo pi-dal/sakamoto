@@ -35,6 +35,23 @@ activation.
 
 ## Core stability and repair
 
+iOS **0.1.37 (47)** resolves S3 `.conf` synchronization conflicts and adds
+device-local rule controls and in-app conflict recovery under **Settings → S3
+Sync**. `S3SyncModel` now normalizes `.conf` bundle paths per entry instead of
+re-prefixing already-prefixed `conf/...` keys when mixed local and imported
+`.conf` files coexist in `sourceBundle`, and `ConfigStore.commitNodesSources`
+no longer writes an unrequested empty `subscriptions.json` on manual-node edits.
+`S3SettingsView` adds **Share rule conf via S3** (`s3.include_conf`) for keeping
+platform-specific `.conf` files device-local, and HTTPS URL-imported `.conf`
+graphs persist their masked remote provenance across cold relaunch so URL
+rules remain owned by the URL importer rather than uploading to or colliding
+with S3. When divergent edits occur, `sourcesync` and `mobilecore` expose the
+reviewed remote ETag and full conflict list, allowing **Resolve conflicting
+files…** to adopt either device or S3 copies for conflicting items while
+preserving non-conflicting updates and rejecting stale local or remote ETag
+changes without overwriting. Recovery policy, VPN behavior and native sing-box
+versions are unchanged.
+
 iOS **0.1.36 (46)** is an energy-efficiency release across the private `Libbox`
 build, PacketTunnel extension, WidgetKit extension, and foreground SwiftUI app.
 The private `libbox` patch removes the 60-second device-sleep auto-unpause timer
