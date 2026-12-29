@@ -208,11 +208,17 @@ func Sync(ctx context.Context, s Settings, c Credentials, local Bundle, base Bas
 // object's ETag still matches reviewedETag. If the remote object changed after
 // review, no write occurs and the updated conflict is returned.
 func SyncResolved(ctx context.Context, s Settings, c Credentials, local Bundle, base Baseline, choice ConflictChoice, reviewedETag string, client *http.Client) (Result, error) {
+	return SyncWithResolution(ctx, s, c, local, base, Resolution{Choice: choice}, reviewedETag, client)
+}
+
+// SyncWithResolution applies a per-file and/or custom-edited conflict
+// resolution only when the remote S3 object's ETag still matches reviewedETag.
+func SyncWithResolution(ctx context.Context, s Settings, c Credentials, local Bundle, base Baseline, res Resolution, reviewedETag string, client *http.Client) (Result, error) {
 	if !s.Enabled {
 		return Result{}, errors.New("S3 sync is disabled")
 	}
-	if choice != ChoiceNone {
-		if (choice != ChoiceUseDevice && choice != ChoiceUseCloud) || reviewedETag == "" {
+	if !res.IsEmpty() {
+		if (res.Choice != ChoiceNone && res.Choice != ChoiceUseDevice && res.Choice != ChoiceUseCloud) || reviewedETag == "" {
 			return Result{}, errors.New("invalid S3 conflict resolution request")
 		}
 	}
@@ -259,8 +265,8 @@ func SyncResolved(ctx context.Context, s Settings, c Credentials, local Bundle, 
 	if !s.ConfIncluded() {
 		local, base = withConf(local, remote), withoutConfBaseline(base)
 	}
-	if choice != ChoiceNone && observedETag != reviewedETag {
-		_, _, staleErr := MergeWithChoice(local, remote, base, ChoiceNone)
+	if !res.IsEmpty() && observedETag != reviewedETag {
+		_, _, staleErr := MergeWithResolution(local, remote, base, Resolution{})
 		var conflictErr *ConflictError
 		if errors.As(staleErr, &conflictErr) {
 			conflictErr.ETag = observedETag
@@ -271,7 +277,7 @@ func SyncResolved(ctx context.Context, s Settings, c Credentials, local Bundle, 
 		}
 		return Result{}, errors.New("sync conflict: remote bundle changed during sync; retry")
 	}
-	merged, downloads, err := MergeWithChoice(local, remote, base, choice)
+	merged, downloads, err := MergeWithResolution(local, remote, base, res)
 	if err != nil {
 		var conflictErr *ConflictError
 		if errors.As(err, &conflictErr) {

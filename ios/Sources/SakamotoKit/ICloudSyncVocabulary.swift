@@ -95,6 +95,14 @@ public struct ICloudSyncPayload: Equatable, Sendable {
 /// may have completed (each completed copy keeps its baseline).
 public enum ICloudConflictChoice: Sendable { case useDevice, useCloud }
 
+public struct ICloudConflictResolution: Equatable, Sendable {
+    public var files: [String: SyncFileDecision]
+
+    public init(files: [String: SyncFileDecision] = [:]) {
+        self.files = files
+    }
+}
+
 public enum ICloudSyncStatus: Equatable, Sendable {
     case disabled
     /// Enabled but no pass has run yet in this install.

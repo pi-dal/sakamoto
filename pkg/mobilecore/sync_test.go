@@ -103,3 +103,94 @@ func TestS3SyncRequestConflictMetadataAndResolution(t *testing.T) {
 		t.Fatalf("unexpected resolved payload: %+v", parsed)
 	}
 }
+
+func TestS3SyncRequestConflictSnapshotAndCustomResolution(t *testing.T) {
+	store := &bridgeTestS3{
+		object: []byte(`{"version":1,"main_conf":"conf/imported.conf","files":{"conf/imported.conf":"[Rule]\nDOMAIN,cloud.example,PROXY\nFINAL,DIRECT\n"}}`),
+		etag:   `"bridge-etag-custom-1"`,
+	}
+	server := httptest.NewTLSServer(store)
+	defer server.Close()
+
+	settings := fmt.Sprintf(`{"enabled":true,"endpoint":%q,"region":"auto","bucket":"b","prefix":"sakamoto"}`, server.URL)
+	creds := `{"access_key":"fixture","secret_key":"fixture"}`
+	local := `{"version":1,"main_conf":"conf/imported.conf","files":{"conf/imported.conf":"[Rule]\nDOMAIN,device.example,PROXY\nFINAL,DIRECT\n"}}`
+
+	req := NewS3SyncRequest()
+	req.client = server.Client()
+	_, err := req.Run(settings, creds, local, "")
+	if err == nil {
+		t.Fatal("expected conflict error")
+	}
+	var snap struct {
+		ETag  string `json:"etag"`
+		Files []struct {
+			Name      string `json:"name"`
+			Local     string `json:"local"`
+			HasLocal  bool   `json:"has_local"`
+			Remote    string `json:"remote"`
+			HasRemote bool   `json:"has_remote"`
+		} `json:"files"`
+	}
+	if err := json.Unmarshal([]byte(req.ConflictSnapshotJSON()), &snap); err != nil {
+		t.Fatalf("unmarshal ConflictSnapshotJSON(%q): %v", req.ConflictSnapshotJSON(), err)
+	}
+	if snap.ETag != `"bridge-etag-custom-1"` || len(snap.Files) != 1 || snap.Files[0].Name != "conf/imported.conf" ||
+		!snap.Files[0].HasLocal || !strings.Contains(snap.Files[0].Local, "device.example") ||
+		!snap.Files[0].HasRemote || !strings.Contains(snap.Files[0].Remote, "cloud.example") {
+		t.Fatalf("unexpected conflict snapshot: %+v", snap)
+	}
+
+	mergedConf := "[Rule]\nDOMAIN,device.example,PROXY\nDOMAIN,cloud.example,PROXY\nFINAL,DIRECT\n"
+	resolutionJSON, _ := json.Marshal(map[string]any{
+		"files": map[string]any{
+			"conf/imported.conf": map[string]any{
+				"action":  "custom",
+				"content": mergedConf,
+			},
+		},
+	})
+	resolveReq := NewS3SyncRequest()
+	resolveReq.client = server.Client()
+	raw, err := resolveReq.RunWithResolution(settings, creds, local, "", string(resolutionJSON), snap.ETag)
+	if err != nil {
+		t.Fatalf("RunWithResolution: %v", err)
+	}
+	if resolveReq.ConflictSnapshotJSON() != "" {
+		t.Fatalf("expected cleared snapshot after resolved pass, got %q", resolveReq.ConflictSnapshotJSON())
+	}
+	var result struct {
+		Uploaded  bool     `json:"uploaded"`
+		Downloads []string `json:"downloads"`
+		Bundle    struct {
+			Files map[string]string `json:"files"`
+		} `json:"bundle"`
+	}
+	if err := json.Unmarshal([]byte(raw), &result); err != nil {
+		t.Fatal(err)
+	}
+	if !result.Uploaded || result.Bundle.Files["conf/imported.conf"] != mergedConf {
+		t.Fatalf("unexpected custom-resolved bundle: %+v", result)
+	}
+	if !reflect.DeepEqual(result.Downloads, []string{"conf/imported.conf"}) {
+		t.Fatalf("expected downloads [conf/imported.conf], got %v", result.Downloads)
+	}
+}
+
+func TestValidateSourceFileAcceptsBothS3AndICloudConfNamesAndRejectsInvalidContent(t *testing.T) {
+	if err := ValidateSourceFile("main.conf", "[Rule]\nDOMAIN,ok.example,PROXY\nFINAL,DIRECT\n"); err != nil {
+		t.Fatalf("expected unprefixed iCloud .conf to pass, got %v", err)
+	}
+	if err := ValidateSourceFile("conf/nested/leaf.conf", "[Rule]\nDOMAIN,leaf.example,DIRECT\n"); err != nil {
+		t.Fatalf("expected prefixed S3 .conf to pass, got %v", err)
+	}
+	if err := ValidateSourceFile("nodes.txt", "not-a-share-link\n"); err == nil {
+		t.Fatal("expected invalid node share link to fail")
+	}
+	if err := ValidateSourceFile("policy.json", `[{"match":"*.example","action":"invalid-action"}]`); err == nil {
+		t.Fatal("expected invalid policy action to fail")
+	}
+	if err := ValidateSourceFile("../escape.conf", "[Rule]\nFINAL,DIRECT\n"); err == nil {
+		t.Fatal("expected traversal path to fail")
+	}
+}

@@ -39,6 +39,7 @@ public struct ICloudSyncOutcome: Equatable, Sendable {
     /// Names the pass skipped (e.g. additional paths with no staged data).
     public var skipped: [String]
     public var discoveredMainConf: String? = nil
+    public var conflictFiles: [SyncConflictFile] = []
 
     public struct Download: Equatable, Sendable {
         public var name: String
@@ -134,6 +135,7 @@ public actor ICloudSyncStore {
         mainConf: String = "",
         discoverConf: Bool = false,
         conflictChoice: ICloudConflictChoice? = nil,
+        conflictResolution: ICloudConflictResolution? = nil,
         validateDownload: @Sendable (String, Data) throws -> Void = { _, _ in },
         sourcesAreCurrent: @Sendable () async -> Bool = { true },
         adoptedBatches: [String: UUID] = [:],
@@ -382,15 +384,53 @@ public actor ICloudSyncStore {
             guard conflictNames.contains(pair.name), let local = pair.data, let remote = remoteCopies[pair.name] else { return nil }
             return (pair.name, Conflict(local: Self.digest(local), remote: Self.digest(remote)))
         })
-        if let conflictChoice, !conflicts.isEmpty, reviewedScope == scope, reviewedConflicts == conflicts {
+        let conflictFiles: [SyncConflictFile] = pairs.compactMap { pair in
+            guard conflictNames.contains(pair.name) else { return nil }
+            return SyncConflictFile(
+                name: pair.name,
+                localContent: pair.data.map { String(decoding: $0, as: UTF8.self) },
+                remoteContent: remoteCopies[pair.name].map { String(decoding: $0, as: UTF8.self) }
+            )
+        }.sorted { $0.name < $1.name }
+
+        let effectiveResolution: ICloudConflictResolution? = conflictResolution ?? conflictChoice.map { choice in
+            let decision: SyncFileDecision = choice == .useCloud ? .useCloud : .useDevice
+            return ICloudConflictResolution(files: Dictionary(uniqueKeysWithValues: conflictNames.map { ($0, decision) }))
+        }
+        let coversAllConflicts = effectiveResolution.map { res in
+            !conflicts.isEmpty && conflicts.keys.allSatisfy { res.files[$0] != nil }
+        } ?? false
+
+        if let effectiveResolution, coversAllConflicts, reviewedScope == scope, reviewedConflicts == conflicts {
             for pair in pairs where conflicts[pair.name] != nil {
-                guard let data = conflictChoice == .useCloud ? remoteCopies[pair.name] : pair.data else { continue }
-                if conflictChoice == .useCloud {
+                guard let decision = effectiveResolution.files[pair.name] else { continue }
+                switch decision {
+                case .useCloud:
+                    guard let data = remoteCopies[pair.name] else { continue }
                     plan.downloads.append(Action(name: pair.name, data: data, message: "used iCloud copy: " + pair.name))
-                } else {
+                    plan.baselines[pair.name] = Self.digest(data)
+                case .useDevice:
+                    guard let data = pair.data else { continue }
                     plan.uploads.append(Action(name: pair.name, data: data, message: "used device copy: " + pair.name))
+                    plan.baselines[pair.name] = Self.digest(data)
+                case .custom(let text):
+                    let data = Data(text.utf8)
+                    guard data.count <= ICloudSyncLimits.maxSourceBytes else {
+                        return fail(ICloudSyncError.sourceTooLarge(pair.name))
+                    }
+                    do { try validateDownload(pair.name, data) }
+                    catch { return fail(error) }
+                    sourceFiles[pair.name] = data
+                    if remoteCopies[pair.name] != data {
+                        plan.uploads.append(Action(name: pair.name, data: data, message: "uploaded merged copy: " + pair.name))
+                    }
+                    if pair.data != data {
+                        plan.downloads.append(Action(name: pair.name, data: data, message: "adopted merged copy: " + pair.name))
+                    }
+                    plan.baselines[pair.name] = Self.digest(data)
+                case .delete:
+                    return fail(ICloudSyncError.filesystem("iCloud sync does not delete shared source files; choose or edit a copy instead"))
                 }
-                plan.baselines[pair.name] = Self.digest(data)
             }
         } else if !conflictNames.isEmpty {
             reviewedScope = scope
@@ -402,18 +442,19 @@ public actor ICloudSyncStore {
                 updates: [],
                 downloads: [],
                 skipped: skipped,
+                conflictFiles: conflictFiles
             )
-        } else if conflictChoice != nil {
+        } else if effectiveResolution != nil {
             return fail(ICloudSyncError.filesystem("The files changed. Sync again to review their current versions."))
         }
-        reviewedConflicts = [:]
-        reviewedScope = nil
 
         for action in plan.downloads { sourceFiles[action.name] = action.data }
         if !deferredConf {
             do { try ICloudSyncPaths.validateConfGraph(main: effectiveMain, files: sourceFiles) }
             catch { return fail(error) }
         }
+        reviewedConflicts = [:]
+        reviewedScope = nil
 
         guard await sourcesAreCurrent() else {
             return fail(ICloudSyncError.filesystem("local sources changed during sync; no copies or baselines were written"))
@@ -454,10 +495,12 @@ public actor ICloudSyncStore {
         }
         // Adoption commits the receipt and the downloaded sources in one manifest write.
         let receipt = ICloudAdoptionReceipt(scope: scope, batch: UUID())
+        let uploadedNames = Set(plan.uploads.map(\.name))
         for item in incoming {
             let previous = state[item.name] ?? ""
-            // An unfinished first upload provides no common ancestor for a download.
-            let ancestor = previous.hasPrefix("creating:") ? "unconfirmed" : previous
+            // An unfinished first upload or a simultaneous custom-merge upload
+            // provides no old common ancestor if local adoption subsequently fails.
+            let ancestor = (uploadedNames.contains(item.name) || previous.hasPrefix("creating:")) ? "unconfirmed" : previous
             currentState[item.name] = "pending:\(ancestor):\(Self.digest(item.data)):\(receipt.batch.uuidString)"
         }
         do {

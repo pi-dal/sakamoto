@@ -7,8 +7,10 @@ protocol S3SyncRequesting: Sendable {
     func cancel()
     func conflictETag() -> String
     func conflictNamesJSON() -> String
+    func conflictSnapshotJSON() -> String
     func run(_ settings: String, credentials: String, local: String, baseline: String) throws -> String
     func runWithChoice(_ settings: String, credentials: String, local: String, baseline: String, choice: String, reviewedETag: String) throws -> String
+    func runWithResolution(_ settings: String, credentials: String, local: String, baseline: String, resolutionJSON: String, reviewedETag: String) throws -> String
 }
 
 private struct LiveS3SyncRequest: S3SyncRequesting, @unchecked Sendable {
@@ -16,6 +18,7 @@ private struct LiveS3SyncRequest: S3SyncRequesting, @unchecked Sendable {
     func cancel() { raw.cancel() }
     func conflictETag() -> String { raw.conflictETag() }
     func conflictNamesJSON() -> String { raw.conflictNamesJSON() }
+    func conflictSnapshotJSON() -> String { raw.conflictSnapshotJSON() }
     func run(_ settings: String, credentials: String, local: String, baseline: String) throws -> String {
         var error: NSError?
         let result = raw.run(settings, credentials: credentials, local: local, baseline: baseline, error: &error)
@@ -25,6 +28,12 @@ private struct LiveS3SyncRequest: S3SyncRequesting, @unchecked Sendable {
     func runWithChoice(_ settings: String, credentials: String, local: String, baseline: String, choice: String, reviewedETag: String) throws -> String {
         var error: NSError?
         let result = raw.run(withChoice: settings, credentials: credentials, local: local, baseline: baseline, choice: choice, reviewedETag: reviewedETag, error: &error)
+        if let error { throw error }
+        return result
+    }
+    func runWithResolution(_ settings: String, credentials: String, local: String, baseline: String, resolutionJSON: String, reviewedETag: String) throws -> String {
+        var error: NSError?
+        let result = raw.run(withResolution: settings, credentials: credentials, local: local, baseline: baseline, resolutionJSON: resolutionJSON, reviewedETag: reviewedETag, error: &error)
         if let error { throw error }
         return result
     }
@@ -41,6 +50,7 @@ final class S3SyncModel: ObservableObject {
         let localJSON: String
         let remoteETag: String
         let names: [String]
+        let snapshot: SyncConflictSnapshot
     }
     private var activeRequest: S3SyncRequesting?
     private var editingOriginal: S3SyncCredentials?
@@ -49,6 +59,7 @@ final class S3SyncModel: ObservableObject {
     @Published private(set) var syncing = false
     @Published private(set) var notice = "Not synced yet"
     @Published private(set) var conflictNames: [String] = []
+    @Published private(set) var conflictSnapshot: SyncConflictSnapshot?
     var hasConflict: Bool { !conflictNames.isEmpty }
     var isActiveConfURLManaged: Bool { store.isRemoteConfSource }
     private let store: ConfigStore
@@ -107,6 +118,7 @@ final class S3SyncModel: ObservableObject {
             if settings != savedSettings {
                 reviewedConflict = nil
                 conflictNames = []
+                conflictSnapshot = nil
             }
             defaults.set(Data(raw.utf8), forKey: settingsKey)
             savedSettings = settings
@@ -180,7 +192,111 @@ final class S3SyncModel: ObservableObject {
         guard !raw.isEmpty, let list = try? JSONDecoder().decode([String].self, from: Data(raw.utf8)) else { return [] }
         return list.filter { !$0.isEmpty }
     }
+    private static func decodeConflictSnapshot(_ raw: String, fallbackNames: [String], localBundle: SourceBundle) -> SyncConflictSnapshot {
+        if !raw.isEmpty,
+           let payload = try? JSONDecoder().decode(S3ConflictSnapshotPayload.self, from: Data(raw.utf8)),
+           !payload.files.isEmpty {
+            return payload.toSnapshot(remoteLabel: "S3")
+        }
+        let files = fallbackNames.map { name in
+            SyncConflictFile(name: name, localContent: localBundle.files[name], remoteContent: nil)
+        }
+        return SyncConflictSnapshot(remoteLabel: "S3", files: files)
+    }
+
+    func validateEditedFile(name: String, content: String) -> String? {
+        var error: NSError?
+        MobilecoreValidateSourceFile(name, content, &error)
+        if let error {
+            return TunnelDiagnostics.sanitized(error.localizedDescription)
+        }
+        return nil
+    }
+
+    func validateResolutionPlan(_ plan: SyncConflictResolutionPlan) -> String? {
+        guard let snapshot = conflictSnapshot else {
+            return "No active S3 sync conflict to resolve."
+        }
+        guard plan.isComplete(for: snapshot) else {
+            return "Choose how to resolve every conflicting item before syncing."
+        }
+        for file in snapshot.files {
+            if case .custom(let content) = plan.files[file.name],
+               let message = validateEditedFile(name: file.name, content: content) {
+                return "\(file.name): \(message)"
+            }
+        }
+        guard var candidate = try? export() else {
+            return "Could not read local sources for validation."
+        }
+        var remoteAllowedIncludes = Set<String>()
+        for file in snapshot.files {
+            if file.name.lowercased().hasSuffix(".conf"),
+               let remoteBody = file.remoteContent,
+               let refs = try? ICloudSyncConf.localIncludes(ofConfContent: Data(remoteBody.utf8)) {
+                let parent = (file.name as NSString).deletingLastPathComponent
+                for ref in refs {
+                    remoteAllowedIncludes.insert(parent.isEmpty ? ref : parent + "/" + ref)
+                }
+            }
+            switch plan.files[file.name] {
+            case .useDevice:
+                if let local = file.localContent { candidate.files[file.name] = local }
+                else { candidate.files.removeValue(forKey: file.name) }
+            case .useCloud:
+                if let remote = file.remoteContent { candidate.files[file.name] = remote }
+                else { candidate.files.removeValue(forKey: file.name) }
+            case .custom(let text):
+                candidate.files[file.name] = text
+            case .delete:
+                candidate.files.removeValue(forKey: file.name)
+            case nil:
+                return "Choose how to resolve \(file.name)."
+            }
+        }
+        if snapshot.mainConfConflict != nil, let selectedMain = plan.selectedMainConf {
+            candidate.mainConf = selectedMain.hasPrefix("conf/") ? selectedMain : "conf/" + selectedMain
+        }
+        if !candidate.mainConf.isEmpty {
+            guard candidate.files[candidate.mainConf] != nil else {
+                return "The selected active rule file (\(candidate.mainConf)) is missing or marked for deletion."
+            }
+            // Verify relative includes locally except children already referenced
+            // by the remote copy that may reside in non-conflicting remote files.
+            var queue = [candidate.mainConf]
+            var visited = Set<String>()
+            while let current = queue.popLast() {
+                guard visited.insert(current).inserted else { continue }
+                guard let body = candidate.files[current] else {
+                    if remoteAllowedIncludes.contains(current) { continue }
+                    return "Missing included rule file: \(current)"
+                }
+                if let refs = try? ICloudSyncConf.localIncludes(ofConfContent: Data(body.utf8)) {
+                    let parent = (current as NSString).deletingLastPathComponent
+                    for ref in refs {
+                        let child = parent.isEmpty ? ref : parent + "/" + ref
+                        let normalized = child.hasPrefix("conf/") ? child : "conf/" + child
+                        queue.append(normalized)
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    func resolveConflict(_ plan: SyncConflictResolutionPlan) {
+        if let validationError = validateResolutionPlan(plan) {
+            notice = "S3 sync: \(validationError)"
+            return
+        }
+        syncNow(resolutionPlan: plan)
+    }
+
     func syncNow(conflictChoice: S3ConflictChoice? = nil) {
+        syncNow(conflictChoice: conflictChoice, resolutionPlan: nil)
+    }
+
+    private func syncNow(conflictChoice: S3ConflictChoice? = nil, resolutionPlan: SyncConflictResolutionPlan?) {
         guard !syncing else { return }
         guard settings.enabled else { notice = "Enable S3 sync first"; return }
         do {
@@ -189,25 +305,32 @@ final class S3SyncModel: ObservableObject {
             let userSettingsJSON = try json(settings)
             let effectiveSettingsJSON = try json(effectiveSettings(for: settings))
             let credentialsJSON = try json(savedCredentials())
-            let localJSON = try json(export())
+            let localBundle = try export()
+            let localJSON = try json(localBundle)
             let baseline = defaults.string(forKey: baselineKey) ?? ""
             let profileID = store.selectedProfileID
             let sourcesBefore = store.sourceBundle
             let capturedBaselineKey = baselineKey
             var activeChoice = conflictChoice
+            var activeResolutionJSON: String?
             var reviewedETag = ""
             var staleLocalChoice = false
-            if conflictChoice != nil {
+            let attemptedResolution = conflictChoice != nil || resolutionPlan != nil
+            if attemptedResolution {
                 if let reviewed = reviewedConflict,
                    reviewed.profileID == profileID,
                    reviewed.effectiveSettingsJSON == effectiveSettingsJSON,
                    reviewed.localJSON == localJSON,
                    !reviewed.remoteETag.isEmpty {
                     reviewedETag = reviewed.remoteETag
+                    if let resolutionPlan {
+                        activeResolutionJSON = try json(resolutionPlan.s3Payload(for: reviewed.snapshot))
+                    }
                 } else {
                     // Local sources or scope changed after review; re-run a
                     // non-destructive review pass instead of overwriting.
                     activeChoice = nil
+                    activeResolutionJSON = nil
                     staleLocalChoice = true
                 }
             }
@@ -221,6 +344,16 @@ final class S3SyncModel: ObservableObject {
                 defer { profileChanges.cancel(); activeRequest = nil; syncing = false }
                 do {
                     let raw = try await Task.detached {
+                        if let activeResolutionJSON {
+                            return try request.runWithResolution(
+                                effectiveSettingsJSON,
+                                credentials: credentialsJSON,
+                                local: localJSON,
+                                baseline: baseline,
+                                resolutionJSON: activeResolutionJSON,
+                                reviewedETag: reviewedETag
+                            )
+                        }
                         if let activeChoice {
                             return try request.runWithChoice(
                                 effectiveSettingsJSON,
@@ -242,34 +375,47 @@ final class S3SyncModel: ObservableObject {
                         throw AppSetupError("Local sources changed during sync; retry without overwriting")
                     }
                     var bundle = Self.adoptPaths(in: response.bundle, matching: sourcesBefore)
-                    for (name, body) in sourcesBefore.files where !(response.downloads ?? []).contains(name) && (name == "policy.json" || name == "subscriptions.json" || name == AutomaticGroupSources.fileName) {
+                    for (name, body) in sourcesBefore.files where !(response.downloads ?? []).contains(name) && bundle.files[name] != nil && (name == "policy.json" || name == "subscriptions.json" || name == AutomaticGroupSources.fileName) {
                         bundle.files[name] = body
                     }
                     try store.adoptSourceBundle(bundle)
                     defaults.set(try json(response.baseline), forKey: capturedBaselineKey)
                     reviewedConflict = nil
                     conflictNames = []
+                    conflictSnapshot = nil
                     notice = "Synced \((response.downloads ?? []).count) source files" + (response.uploaded ? "; uploaded changes" : "")
                 } catch {
                     let names = Self.decodeConflictNames(request.conflictNamesJSON())
                     let remoteETag = request.conflictETag()
                     if !names.isEmpty {
+                        let snap = Self.decodeConflictSnapshot(
+                            request.conflictSnapshotJSON(),
+                            fallbackNames: names,
+                            localBundle: localBundle
+                        )
                         conflictNames = names
+                        conflictSnapshot = snap
                         reviewedConflict = ReviewedConflict(
                             profileID: profileID,
                             effectiveSettingsJSON: effectiveSettingsJSON,
                             localJSON: localJSON,
                             remoteETag: remoteETag,
-                            names: names
+                            names: names,
+                            snapshot: snap
                         )
-                        if staleLocalChoice || conflictChoice != nil {
+                        if staleLocalChoice || attemptedResolution {
                             notice = "The files changed since your last review. Choose which versions to keep again."
                         } else {
                             notice = "S3 sync: \(error.localizedDescription)"
                         }
+                    } else if attemptedResolution, reviewedConflict != nil {
+                        // Preserve the active conflict snapshot on transient or validation
+                        // errors so the user does not lose manual edits in the sheet.
+                        notice = "S3 sync: \(error.localizedDescription)"
                     } else {
                         reviewedConflict = nil
                         conflictNames = []
+                        conflictSnapshot = nil
                         notice = "S3 sync: \(error.localizedDescription)"
                     }
                 }

@@ -41,7 +41,7 @@ objects = {
 etags = {'/fixture/conf-local/sources-v1.json': '"server-seed-1"'}
 applied_mutations = set()
 receipts = {
-    'conf_e2e': {'puts': [], 'stale_etag_blocked': False},
+    'conf_e2e': {'puts': [], 'stale_etag_blocked': False, 'custom_merged_uploaded': False},
     'conf_local': {'puts': 0},
 }
 
@@ -52,7 +52,7 @@ class Endpoint(SignedFixtureEndpoint):
         if self.path != path or path not in objects:
             return
         docs = documents()
-        for idx, domain in [(1, 'cloud-v1.example'), (2, 'cloud-v2.example'), (3, 'cloud-v3.example')]:
+        for idx, domain in [(1, 'cloud-v1.example'), (2, 'cloud-v2.example'), (3, 'cloud-v3.example'), (4, 'cloud-v4.example')]:
             marker = f's3-conf-mutate-{idx}'
             if marker not in applied_mutations and (docs / marker).exists():
                 applied_mutations.add(marker)
@@ -113,6 +113,9 @@ class Endpoint(SignedFixtureEndpoint):
             next_etag = f'"conf-put-{len(receipts["conf_e2e"]["puts"]) + 1}"'
             etags[self.path] = next_etag
             objects[self.path] = body
+            imported_body = parsed.get('files', {}).get('conf/imported.conf', '')
+            if 'device-v3.example' in imported_body and 'cloud-v4.example' in imported_body:
+                receipts['conf_e2e']['custom_merged_uploaded'] = True
             receipts['conf_e2e']['puts'].append({
                 'etag': next_etag,
                 'main_conf': parsed.get('main_conf', ''),
@@ -163,7 +166,7 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(('127
         shutil.copyfile(fixtures / name, docs / name)
     cases = ['cancel', 'switch', 'edit', 'control']
     markers = [f's3-{step}-{case}' for step in ['waiting', 'release'] for case in cases]
-    conf_markers = [f's3-conf-mutate-{idx}' for idx in [1, 2, 3]]
+    conf_markers = [f's3-conf-mutate-{idx}' for idx in [1, 2, 3, 4]]
     for marker in ['s3-after-rejection', 's3-restart', *markers, *conf_markers]:
         (docs / marker).unlink(missing_ok=True)
     (docs / 's3-endpoint').write_text(f'https://127.0.0.1:{server.server_port}')
@@ -174,7 +177,7 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(('127
             assert row['update_puts'] == int(prefix == 'control') and row['marker_received'] == (prefix == 'control') and (row['before'] == row['after']) == (prefix != 'control'), row
         assert receipts['same_session_signed_get'] and receipts['cold_start_signed_get']
         subprocess.run(['xcodebuild', '-project', 'ios/SakamotoNativeTests.xcodeproj', '-scheme', 'SakamotoNativeTests', '-destination', 'platform=iOS Simulator,id=' + sim, '-derivedDataPath', 'ios/build/mobile-recovery', '-parallel-testing-enabled', 'NO', '-resultBundlePath', str(fixtures / ('s3-conf-' + str(time.time_ns()) + '.xcresult')), '-only-testing:SakamotoNativeTests/NativeProfileIsolationTests/testS3ConfConflictAndResolutionEndToEnd', 'test-without-building'], check=True)
-        assert len(receipts['conf_e2e']['puts']) == 3 and receipts['conf_e2e']['stale_etag_blocked'], receipts['conf_e2e']
+        assert len(receipts['conf_e2e']['puts']) == 4 and receipts['conf_e2e']['stale_etag_blocked'] and receipts['conf_e2e']['custom_merged_uploaded'], receipts['conf_e2e']
         assert receipts['conf_e2e']['puts'][1]['main_conf'] == 'conf/imported.conf'
         assert receipts['conf_local']['puts'] == 1, receipts['conf_local']
         (fixtures / 'ios-s3-settings.json').write_text(json.dumps(receipts, indent=2) + '\n')

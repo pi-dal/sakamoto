@@ -230,6 +230,20 @@ struct SettingsView: View {
                         } message: {
                             Text("Node links, subscription URLs and imported conf may contain credentials. They will be uploaded to iCloud Drive. Generated configs, keys and logs remain local.")
                         }
+                        .sheet(isPresented: $resolveSyncConflict) {
+                            if let snapshot = sync.conflictSnapshot {
+                                SyncConflictResolverView(
+                                    snapshot: snapshot,
+                                    allowDeletion: false,
+                                    isSyncing: sync.syncing,
+                                    hasActiveConflict: sync.status.isConflict,
+                                    statusMessage: sync.notice ?? sync.status.summary,
+                                    validateFile: { name, content in sync.validateEditedFile(name: name, content: content) },
+                                    validatePlan: { plan in sync.validateResolutionPlan(plan) },
+                                    onApply: { plan in sync.resolveConflict(plan) }
+                                )
+                            }
+                        }
                 }
                 NavigationLink("S3 Sync") { S3SettingsView(model: s3) }
             }
@@ -418,14 +432,8 @@ struct SettingsView: View {
                         .font(.footnote)
                         .foregroundStyle(.primary)
                     Button("Resolve conflicting files…") { resolveSyncConflict = true }
-                        .disabled(sync.syncing)
-                        .confirmationDialog("Which copies do you want to keep?", isPresented: $resolveSyncConflict, titleVisibility: .visible) {
-                            Button("Replace device copies with iCloud copies", role: .destructive) { sync.syncNow(conflictChoice: .useCloud) }
-                            Button("Replace iCloud copies with device copies", role: .destructive) { sync.syncNow(conflictChoice: .useDevice) }
-                            Button("Cancel", role: .cancel) {}
-                        } message: {
-                            Text("This choice applies to: " + names.joined(separator: ", "))
-                        }
+                        .disabled(sync.syncing || sync.conflictSnapshot == nil)
+                        .accessibilityIdentifier("ICloudResolveConflictsButton")
                 }
                 DisclosureGroup("Sync options") {
                     Toggle("Include rule configuration", isOn: Binding(

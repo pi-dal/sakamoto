@@ -89,6 +89,7 @@ private final class InMemoryS3Bucket: @unchecked Sendable {
         private var cancelled = false
         private var recordedETag = ""
         private var recordedNames = ""
+        private var recordedSnapshot = ""
 
         init(bucket: InMemoryS3Bucket) { self.bucket = bucket }
 
@@ -107,22 +108,37 @@ private final class InMemoryS3Bucket: @unchecked Sendable {
             return recordedNames
         }
 
+        func conflictSnapshotJSON() -> String {
+            lock.lock(); defer { lock.unlock() }
+            return recordedSnapshot
+        }
+
         func run(_ settings: String, credentials: String, local: String, baseline: String) throws -> String {
-            try execute(settings: settings, credentials: credentials, local: local, baseline: baseline, choice: nil, reviewedETag: nil)
+            try execute(settings: settings, credentials: credentials, local: local, baseline: baseline, resolution: nil, reviewedETag: nil)
         }
 
         func runWithChoice(_ settings: String, credentials: String, local: String, baseline: String, choice: String, reviewedETag: String) throws -> String {
             guard let parsed = S3ConflictChoice(rawValue: choice), !reviewedETag.isEmpty else {
                 throw NSError(domain: "InMemoryS3Bucket", code: 1, userInfo: [NSLocalizedDescriptionKey: "invalid S3 conflict resolution choice"])
             }
-            return try execute(settings: settings, credentials: credentials, local: local, baseline: baseline, choice: parsed, reviewedETag: reviewedETag)
+            return try execute(settings: settings, credentials: credentials, local: local, baseline: baseline, resolution: S3ResolutionPayload(choice: parsed), reviewedETag: reviewedETag)
         }
 
-        private func execute(settings settingsRaw: String, credentials credsRaw: String, local localRaw: String, baseline baselineRaw: String, choice: S3ConflictChoice?, reviewedETag: String?) throws -> String {
+        func runWithResolution(_ settings: String, credentials: String, local: String, baseline: String, resolutionJSON: String, reviewedETag: String) throws -> String {
+            guard !reviewedETag.isEmpty,
+                  let payload = try? JSONDecoder().decode(S3ResolutionPayload.self, from: Data(resolutionJSON.utf8)),
+                  (payload.choice != nil || !payload.files.isEmpty || !(payload.mainConf ?? "").isEmpty) else {
+                throw NSError(domain: "InMemoryS3Bucket", code: 1, userInfo: [NSLocalizedDescriptionKey: "invalid S3 conflict resolution request"])
+            }
+            return try execute(settings: settings, credentials: credentials, local: local, baseline: baseline, resolution: payload, reviewedETag: reviewedETag)
+        }
+
+        private func execute(settings settingsRaw: String, credentials credsRaw: String, local localRaw: String, baseline baselineRaw: String, resolution: S3ResolutionPayload?, reviewedETag: String?) throws -> String {
             lock.lock()
             let wasCancelled = cancelled
             recordedETag = ""
             recordedNames = ""
+            recordedSnapshot = ""
             lock.unlock()
             if wasCancelled { throw CancellationError() }
 
@@ -151,14 +167,16 @@ private final class InMemoryS3Bucket: @unchecked Sendable {
                 confIncluded: decodedSettings.confIncluded,
                 base: base,
                 target: target,
-                choice: choice,
+                resolution: resolution,
                 reviewedETag: reviewedETag,
-                recordConflict: { [weak self] etag, names in
+                recordConflict: { [weak self] etag, names, snapshot in
                     guard let self else { return }
                     let raw = (try? JSONEncoder().encode(names)).map { String(decoding: $0, as: UTF8.self) } ?? "[]"
+                    let snapRaw = (try? JSONEncoder().encode(snapshot)).map { String(decoding: $0, as: UTF8.self) } ?? ""
                     self.lock.lock()
                     self.recordedETag = etag
                     self.recordedNames = raw
+                    self.recordedSnapshot = snapRaw
                     self.lock.unlock()
                 }
             )
@@ -191,9 +209,9 @@ private final class InMemoryS3Bucket: @unchecked Sendable {
         confIncluded: Bool,
         base initialBase: S3Baseline,
         target: String,
-        choice: S3ConflictChoice?,
+        resolution: S3ResolutionPayload?,
         reviewedETag: String?,
-        recordConflict: (String, [String]) -> Void
+        recordConflict: (String, [String], S3ConflictSnapshotPayload) -> Void
     ) throws -> String {
         lock.lock(); defer { lock.unlock() }
         lastExportedLocal = caller
@@ -208,15 +226,47 @@ private final class InMemoryS3Bucket: @unchecked Sendable {
             base = Self.withoutConfBaseline(base)
         }
 
-        func merge(applying activeChoice: S3ConflictChoice?) throws -> (SourceBundle, [String]) {
+        func merge(applying activeRes: S3ResolutionPayload?) throws -> (SourceBundle, [String]) {
             var merged = SourceBundle()
-            let allNames = Set(local.files.keys).union(remote.files.keys).union(base.hashes.keys).sorted()
-            var downloads: [String] = []
+            let allNames = Set(local.files.keys)
+                .union(remote.files.keys)
+                .union(base.hashes.keys)
+                .union(activeRes?.files.keys.map { $0 } ?? [])
+                .sorted()
+            var downloadSet = Set<String>()
+            var customResolved = Set<String>()
             var firstMessage: String?
             var conflicts = Set<String>()
+            var mainConflictEntry: S3ConflictSnapshotPayload.MainEntry?
             func fail(_ msg: String, _ items: String...) {
                 if firstMessage == nil { firstMessage = msg }
                 for item in items where !item.isEmpty { conflicts.insert(item) }
+            }
+            func resolveFor(_ name: String) -> S3FileResolution? {
+                if let explicit = activeRes?.files[name] { return explicit }
+                switch activeRes?.choice {
+                case .useDevice: return S3FileResolution(action: .useDevice)
+                case .useCloud: return S3FileResolution(action: .useCloud)
+                case nil: return nil
+                }
+            }
+            func applyDecision(_ name: String, _ l: String?, _ r: String?, _ fr: S3FileResolution) {
+                switch fr.action {
+                case .useDevice:
+                    if let l { merged.files[name] = l }
+                case .useCloud:
+                    if let r {
+                        merged.files[name] = r
+                        if l != r { downloadSet.insert(name) }
+                    } else if l != nil, !(activeRes?.files.isEmpty ?? true) {
+                        downloadSet.insert(name)
+                    }
+                case .custom:
+                    merged.files[name] = fr.content ?? ""
+                    customResolved.insert(name)
+                case .delete:
+                    if l != nil { downloadSet.insert(name) }
+                }
             }
 
             for name in allNames {
@@ -224,45 +274,44 @@ private final class InMemoryS3Bucket: @unchecked Sendable {
                 let r = remote.files[name]
                 let prev = base.hashes[name]
                 let known = prev != nil
+                if let explicit = activeRes?.files[name] {
+                    applyDecision(name, l, r, explicit)
+                    continue
+                }
                 if let l, let r, l == r {
                     merged.files[name] = l
                 } else if l == nil && r == nil {
-                    if known && activeChoice == nil { fail("sync conflict: source removed: \(name)", name) }
+                    if known {
+                        if let fr = resolveFor(name) { applyDecision(name, l, r, fr) }
+                        else { fail("sync conflict: source removed: \(name)", name) }
+                    }
                 } else if l == nil, let r {
                     if known {
-                        switch activeChoice {
-                        case nil: fail("sync conflict: local source removed: \(name)", name)
-                        case .useCloud: merged.files[name] = r; downloads.append(name)
-                        case .useDevice: break
-                        }
+                        if let fr = resolveFor(name) { applyDecision(name, l, r, fr) }
+                        else { fail("sync conflict: local source removed: \(name)", name) }
                     } else {
-                        merged.files[name] = r; downloads.append(name)
+                        merged.files[name] = r; downloadSet.insert(name)
                     }
                 } else if let l, r == nil {
                     if known {
-                        switch activeChoice {
-                        case nil: fail("sync conflict: remote source removed: \(name)", name)
-                        case .useDevice: merged.files[name] = l
-                        case .useCloud: break
-                        }
+                        if let fr = resolveFor(name) { applyDecision(name, l, r, fr) }
+                        else { fail("sync conflict: remote source removed: \(name)", name) }
                     } else {
                         merged.files[name] = l
                     }
                 } else if let l, let r {
                     if let prev, Self.sha256Hex(l) == prev {
-                        merged.files[name] = r; downloads.append(name)
+                        merged.files[name] = r; downloadSet.insert(name)
                     } else if let prev, Self.sha256Hex(r) == prev {
                         merged.files[name] = l
                     } else {
-                        switch activeChoice {
-                        case nil: fail("sync conflict: both copies changed: \(name)", name)
-                        case .useCloud: merged.files[name] = r; downloads.append(name)
-                        case .useDevice: merged.files[name] = l
-                        }
+                        if let fr = resolveFor(name) { applyDecision(name, l, r, fr) }
+                        else { fail("sync conflict: both copies changed: \(name)", name) }
                     }
                 }
             }
 
+            var downloads = downloadSet.sorted()
             let baseMain = base.mainConf ?? ""
             if local.mainConf == remote.mainConf {
                 merged.mainConf = local.mainConf
@@ -274,33 +323,52 @@ private final class InMemoryS3Bucket: @unchecked Sendable {
                 merged.mainConf = remote.mainConf
             } else if baseMain == remote.mainConf {
                 merged.mainConf = local.mainConf
+            } else if let selectedMain = activeRes?.mainConf, !selectedMain.isEmpty {
+                merged.mainConf = selectedMain
+            } else if activeRes?.choice == .useCloud && (activeRes?.files.isEmpty ?? true) {
+                merged = Self.withConf(merged, from: remote)
+                downloads = downloads.filter { !$0.hasPrefix("conf/") } +
+                    remote.files.keys.filter { $0.hasPrefix("conf/") && local.files[$0] != remote.files[$0] }.sorted()
+            } else if activeRes?.choice == .useDevice && (activeRes?.files.isEmpty ?? true) {
+                merged = Self.withConf(merged, from: local)
+                downloads.removeAll { $0.hasPrefix("conf/") }
+            } else if activeRes?.choice == .useCloud {
+                merged.mainConf = remote.mainConf
+            } else if activeRes?.choice == .useDevice {
+                merged.mainConf = local.mainConf
             } else {
-                switch activeChoice {
-                case nil:
-                    fail("sync conflict: main conf changed on both devices", local.mainConf, remote.mainConf)
-                case .useCloud:
-                    merged = Self.withConf(merged, from: remote)
-                    downloads = downloads.filter { !$0.hasPrefix("conf/") } +
-                        remote.files.keys.filter { $0.hasPrefix("conf/") && local.files[$0] != remote.files[$0] }.sorted()
-                case .useDevice:
-                    merged = Self.withConf(merged, from: local)
-                    downloads.removeAll { $0.hasPrefix("conf/") }
-                }
+                mainConflictEntry = S3ConflictSnapshotPayload.MainEntry(local: local.mainConf, remote: remote.mainConf)
+                fail("sync conflict: main conf changed on both devices", local.mainConf, remote.mainConf)
             }
 
             if let firstMessage {
-                recordConflict(observedETag, conflicts.sorted())
+                let sortedConflicts = conflicts.sorted()
+                let entries = sortedConflicts.map { item in
+                    S3ConflictSnapshotPayload.FileEntry(
+                        name: item,
+                        local: local.files[item],
+                        hasLocal: local.files[item] != nil,
+                        remote: remote.files[item],
+                        hasRemote: remote.files[item] != nil
+                    )
+                }
+                let snap = S3ConflictSnapshotPayload(etag: observedETag, files: entries, mainConf: mainConflictEntry)
+                recordConflict(observedETag, sortedConflicts, snap)
                 throw NSError(domain: "sourcesync", code: 409, userInfo: [NSLocalizedDescriptionKey: firstMessage])
             }
+            for customName in customResolved where merged.files[customName] != local.files[customName] {
+                if !downloads.contains(customName) { downloads.append(customName) }
+            }
+            downloads.sort()
             return (merged, downloads)
         }
 
-        if choice != nil, observedETag != reviewedETag {
+        if resolution != nil, observedETag != reviewedETag {
             _ = try merge(applying: nil)
             throw NSError(domain: "sourcesync", code: 409, userInfo: [NSLocalizedDescriptionKey: "sync conflict: remote bundle changed during sync; retry"])
         }
 
-        let (merged, downloads) = try merge(applying: choice)
+        let (merged, downloads) = try merge(applying: resolution)
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
         let mergedRaw = String(decoding: try encoder.encode(merged), as: UTF8.self)
@@ -679,5 +747,187 @@ final class S3SyncConflictAppTests: XCTestCase {
         try await waitForSync(s3)
         XCTAssertEqual(s3.notice, "Synced 0 source files")
         XCTAssertTrue(s3.conflictNames.isEmpty)
+    }
+
+    func testS3CustomConflictEditingValidatesInlineAndAdoptsMergedConfAndPolicy() async throws {
+        try AppServiceSetup.apply()
+        let suite = "sakamoto-s3-custom-edit-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let store = ConfigStore(persistence: defaults, keyStore: StubS3KeyStore())
+        defer { cleanupProfiles(of: store) }
+        let vault = StubS3KeyStore()
+        let bucket = InMemoryS3Bucket()
+        let s3 = S3SyncModel(store: store, defaults: defaults, vault: vault, makeRequest: bucket.makeRequest)
+        try configureS3(s3, vault: vault)
+
+        let baseConf = "[General]\ninclude = nested/leaf.conf\n[Rule]\nFINAL,DIRECT\n"
+        let leafConf = "[Rule]\nDOMAIN,leaf.example,DIRECT\n"
+        let deviceConf = "[General]\ninclude = nested/leaf.conf\n[Rule]\nDOMAIN,iphone.example,PROXY\nFINAL,DIRECT\n"
+        let cloudConf = "[General]\ninclude = nested/leaf.conf\n[Rule]\nDOMAIN,mac.example,PROXY\nFINAL,DIRECT\n"
+
+        try store.commitNodesSources(NodesSourcesBook(nodes: [nodeA]))
+        try store.commitPolicy(PolicyBook(rules: [StagedPolicyRule(match: "domain:base.example", action: "direct")]))
+        try store.commitImportedConfFiles(
+            main: "conf/imported.conf",
+            files: [
+                "conf/imported.conf": baseConf,
+                "conf/nested/leaf.conf": leafConf,
+            ],
+            source: ImportedSource(displaySource: "Clipboard", content: baseConf)
+        )
+        s3.syncNow()
+        try await waitForSync(s3)
+        XCTAssertEqual(bucket.puts, 1)
+
+        // Both sides diverge on conf/imported.conf AND policy.json.
+        try store.commitImportedConfFiles(
+            main: "conf/imported.conf",
+            files: [
+                "conf/imported.conf": deviceConf,
+                "conf/nested/leaf.conf": leafConf,
+            ],
+            source: ImportedSource(displaySource: "Clipboard", content: deviceConf)
+        )
+        try store.commitPolicy(PolicyBook(rules: [StagedPolicyRule(match: "domain:iphone-policy.example", action: "direct")]))
+
+        var remoteDiverged = try XCTUnwrap(bucket.remoteBundle)
+        remoteDiverged.files["conf/imported.conf"] = cloudConf
+        remoteDiverged.files["policy.json"] = #"[{"match":"domain:mac-policy.example","action":"proxy"}]"#
+        bucket.seed(bundle: remoteDiverged, etag: "\"edit-v1\"")
+
+        s3.syncNow()
+        try await waitForSync(s3)
+        let snapshot = try XCTUnwrap(s3.conflictSnapshot)
+        XCTAssertEqual(snapshot.remoteLabel, "S3")
+        XCTAssertEqual(snapshot.files.map(\.name), ["conf/imported.conf", "policy.json"])
+        XCTAssertEqual(snapshot.files[0].localContent, deviceConf)
+        XCTAssertEqual(snapshot.files[0].remoteContent, cloudConf)
+
+        // Inline single-file validation catches broken share link / broken policy JSON.
+        XCTAssertNotNil(s3.validateEditedFile(name: "nodes.txt", content: "invalid-link\n"))
+        XCTAssertNotNil(s3.validateEditedFile(name: "policy.json", content: #"[{"match":"*.bad","action":"bogus"}]"#))
+        XCTAssertNil(s3.validateEditedFile(name: "conf/imported.conf", content: deviceConf))
+
+        // Whole-plan validation catches missing relative include before starting a network sync.
+        var badIncludePlan = SyncConflictResolutionPlan(files: [
+            "conf/imported.conf": .custom("[General]\ninclude = nested/missing.conf\n[Rule]\nFINAL,DIRECT\n"),
+            "policy.json": .useDevice,
+        ])
+        XCTAssertNotNil(s3.validateResolutionPlan(badIncludePlan))
+
+        // Assemble merged .conf via SyncConflictDiff + custom merged policy.json (with pretty whitespace to verify canonical adoption!).
+        let diff = SyncConflictDiff.analyze(device: deviceConf, cloud: cloudConf)
+        let hunkIDs = diff.segments.compactMap { seg -> Int? in
+            if case .conflict = seg.kind { return seg.id }
+            return nil
+        }
+        let mergedConf = diff.assemble(choices: Dictionary(uniqueKeysWithValues: hunkIDs.map { ($0, DiffHunkChoice.bothDeviceFirst) }))
+        XCTAssertTrue(mergedConf.contains("DOMAIN,iphone.example,PROXY"))
+        XCTAssertTrue(mergedConf.contains("DOMAIN,mac.example,PROXY"))
+
+        badIncludePlan.files["conf/imported.conf"] = .custom(mergedConf)
+        badIncludePlan.files["policy.json"] = .custom("""
+        [
+          {"action": "direct", "match": "domain:iphone-policy.example"},
+          {"action": "proxy", "match": "domain:mac-policy.example"}
+        ]
+        """)
+        XCTAssertNil(s3.validateResolutionPlan(badIncludePlan))
+
+        let putsBefore = bucket.puts
+        s3.resolveConflict(badIncludePlan)
+        try await waitForSync(s3)
+
+        XCTAssertNil(s3.conflictSnapshot)
+        XCTAssertTrue(s3.conflictNames.isEmpty)
+        XCTAssertEqual(bucket.puts, putsBefore + 1)
+        XCTAssertEqual(store.sourceBundle.files["conf/imported.conf"], mergedConf)
+        XCTAssertEqual(bucket.remoteBundle?.files["conf/imported.conf"], mergedConf)
+        XCTAssertEqual(store.policy.rules.map(\.match), ["domain:iphone-policy.example", "domain:mac-policy.example"])
+
+        // Follow-up sync is clean with 0 extra PUTs.
+        s3.syncNow()
+        try await waitForSync(s3)
+        XCTAssertEqual(s3.notice, "Synced 0 source files")
+        XCTAssertEqual(bucket.puts, putsBefore + 1)
+    }
+
+    func testICloudCustomConflictEditingValidatesAndAdoptsMergedConfIntoConfigStore() async throws {
+        try AppServiceSetup.apply()
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("sakamoto-icloud-edit-\(UUID().uuidString)", isDirectory: true)
+        let localSyncDir = tempRoot.appendingPathComponent("local-state", isDirectory: true)
+        let cloudFolder = tempRoot.appendingPathComponent("cloud-folder", isDirectory: true)
+        try fm.createDirectory(at: cloudFolder, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        let suite = "sakamoto-icloud-custom-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(localSyncDir.path, forKey: "sakamoto.icloud.sync.localdir")
+
+        let store = ConfigStore(persistence: defaults, keyStore: StubS3KeyStore())
+        defer { cleanupProfiles(of: store) }
+
+        let deviceConf = "[General]\ndns-server = 192.0.2.53\n[Rule]\nDOMAIN,iphone-icloud.example,PROXY\nFINAL,DIRECT\n"
+        let cloudConf = "[General]\ndns-server = 192.0.2.53\n[Rule]\nDOMAIN,mac-icloud.example,PROXY\nFINAL,DIRECT\n"
+        try store.commitNodesSources(NodesSourcesBook(nodes: [nodeA]))
+        try store.commitImport(ImportedSource(displaySource: "shared.conf", content: deviceConf))
+
+        try Data(cloudConf.utf8).write(to: cloudFolder.appendingPathComponent("shared.conf"))
+        try Data((nodeA.rawLink + "\n" + nodeB.rawLink + "\n").utf8).write(to: cloudFolder.appendingPathComponent("nodes.txt"))
+
+        let icloud = ICloudSyncModel(
+            store: store,
+            defaults: defaults,
+            cloudFilesystem: LocalFilesystem(),
+            accessDirectory: { _ in true },
+            releaseDirectory: { _ in }
+        )
+        icloud.selectDirectory(.success(cloudFolder))
+        icloud.confirmEnable()
+
+        icloud.syncNow()
+        for _ in 0..<200 where icloud.syncing { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertFalse(icloud.syncing)
+        XCTAssertTrue(icloud.status.isConflict, icloud.status.summary)
+
+        let snapshot = try XCTUnwrap(icloud.conflictSnapshot)
+        XCTAssertEqual(snapshot.remoteLabel, "iCloud")
+        XCTAssertEqual(snapshot.files.map(\.name), ["nodes.txt", "shared.conf"])
+
+        // Inline validator rejects .conf lacking [General]/[Rule] and broken node share links.
+        XCTAssertNotNil(icloud.validateEditedFile(name: "shared.conf", content: "DOMAIN,no-header.example,PROXY\n"))
+        XCTAssertNotNil(icloud.validateEditedFile(name: "nodes.txt", content: "not-a-node\n"))
+
+        let mergedConf = "[General]\ndns-server = 192.0.2.53\n[Rule]\nDOMAIN,iphone-icloud.example,PROXY\nDOMAIN,mac-icloud.example,PROXY\nFINAL,DIRECT\n"
+        let plan = SyncConflictResolutionPlan(files: [
+            "shared.conf": .custom(mergedConf),
+            "nodes.txt": .useCloud,
+        ])
+        XCTAssertNil(icloud.validateResolutionPlan(plan))
+
+        icloud.resolveConflict(plan)
+        for _ in 0..<200 where icloud.syncing { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertFalse(icloud.syncing)
+
+        guard case .synced = icloud.status else {
+            return XCTFail("Expected iCloud synced status, got \(icloud.status.summary)")
+        }
+        XCTAssertNil(icloud.conflictSnapshot)
+        XCTAssertEqual(store.sourceBundle.files["shared.conf"], mergedConf)
+        XCTAssertEqual(try String(contentsOf: cloudFolder.appendingPathComponent("shared.conf"), encoding: .utf8), mergedConf)
+        XCTAssertEqual(store.nodesSources.nodes.count, 2)
+
+        // Follow-up sync is upToDate.
+        icloud.syncNow()
+        for _ in 0..<200 where icloud.syncing { try await Task.sleep(nanoseconds: 10_000_000) }
+        guard case .upToDate = icloud.status else {
+            return XCTFail("Expected iCloud upToDate on follow-up sync, got \(icloud.status.summary)")
+        }
     }
 }

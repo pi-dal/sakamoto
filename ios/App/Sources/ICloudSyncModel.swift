@@ -33,6 +33,7 @@ final class ICloudSyncModel: ObservableObject {
     @Published private(set) var status: ICloudSyncStatus = .disabled
     @Published private(set) var syncing = false
     @Published private(set) var notice: String?
+    @Published private(set) var conflictSnapshot: SyncConflictSnapshot?
     /// Additional source paths as an editable single string (one per line).
     @Published var additionalPathsDraft: String = ""
     @Published private(set) var directoryLabel = "Choose iCloud Drive folder"
@@ -211,6 +212,7 @@ final class ICloudSyncModel: ObservableObject {
             defaults.set(data, forKey: Self.settingsKey)
         }
         notice = nil
+        conflictSnapshot = nil
         status = next.enabled ? .waitingFirstRun : .disabled
     }
 
@@ -236,7 +238,110 @@ final class ICloudSyncModel: ObservableObject {
 
     // MARK: The pass
 
+    nonisolated private static func validateICloudSourceData(name: String, data: Data) throws {
+        switch name {
+        case "nodes.txt":
+            _ = try NodeFileImport.parse(data, allowEmpty: true, validate: ConfigModel.validateNode)
+        case "policy.json", "subscriptions.json", AutomaticGroupSources.fileName:
+            try ConfigStore.validateStructuredSource(name: name, data: data)
+        default:
+            if name.lowercased().hasSuffix(".conf") {
+                _ = try ICloudSyncConf.localIncludes(ofConfContent: data)
+                var error: NSError?
+                _ = MobilecoreParseConfContentJSON(String(decoding: data, as: UTF8.self), &error)
+                if let error { throw error }
+            } else {
+                var error: NSError?
+                MobilecoreValidateSourceFile(name, String(decoding: data, as: UTF8.self), &error)
+                if let error { throw error }
+            }
+        }
+    }
+
+    func validateEditedFile(name: String, content: String) -> String? {
+        do {
+            guard ICloudSyncPaths.isValidSourceName(name) else {
+                throw ICloudSyncError.forbiddenSourceName(name)
+            }
+            let data = Data(content.utf8)
+            guard data.count <= ICloudSyncLimits.maxSourceBytes else {
+                throw ICloudSyncError.sourceTooLarge(name)
+            }
+            try Self.validateICloudSourceData(name: name, data: data)
+            return nil
+        } catch {
+            return TunnelDiagnostics.sanitized(ICloudSyncStore.describe(error))
+        }
+    }
+
+    func validateResolutionPlan(_ plan: SyncConflictResolutionPlan) -> String? {
+        guard let snapshot = conflictSnapshot else {
+            return "No active iCloud sync conflict to resolve."
+        }
+        guard plan.isComplete(for: snapshot) else {
+            return "Choose how to resolve every conflicting file before syncing."
+        }
+        var candidateFiles = Dictionary(uniqueKeysWithValues: store.sourceBundle.files.map { ($0.key, Data($0.value.utf8)) })
+        var remoteAllowedIncludes = Set<String>()
+        for file in snapshot.files {
+            if file.name.lowercased().hasSuffix(".conf"),
+               let remoteBody = file.remoteContent,
+               let refs = try? ICloudSyncConf.localIncludes(ofConfContent: Data(remoteBody.utf8)) {
+                let parent = (file.name as NSString).deletingLastPathComponent
+                for ref in refs {
+                    remoteAllowedIncludes.insert(parent.isEmpty ? ref : parent + "/" + ref)
+                }
+            }
+            switch plan.files[file.name] {
+            case .useDevice:
+                if let local = file.localContent { candidateFiles[file.name] = Data(local.utf8) }
+            case .useCloud:
+                if let remote = file.remoteContent { candidateFiles[file.name] = Data(remote.utf8) }
+            case .custom(let content):
+                if let message = validateEditedFile(name: file.name, content: content) {
+                    return "\(file.name): \(message)"
+                }
+                candidateFiles[file.name] = Data(content.utf8)
+            case .delete:
+                return "iCloud sync does not delete shared source files; choose or edit a copy instead."
+            case nil:
+                return "Choose how to resolve \(file.name)."
+            }
+        }
+        let activeMain = settings.includesConf ? store.sourceBundle.mainConf : ""
+        if !activeMain.isEmpty {
+            var queue = [activeMain]
+            var visited = Set<String>()
+            while let current = queue.popLast() {
+                guard visited.insert(current).inserted else { continue }
+                guard let body = candidateFiles[current] else {
+                    if remoteAllowedIncludes.contains(current) { continue }
+                    return "Missing included rule file: \(current)"
+                }
+                if let refs = try? ICloudSyncConf.localIncludes(ofConfContent: body) {
+                    let parent = (current as NSString).deletingLastPathComponent
+                    for ref in refs {
+                        queue.append(parent.isEmpty ? ref : parent + "/" + ref)
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    func resolveConflict(_ plan: SyncConflictResolutionPlan) {
+        if let validationError = validateResolutionPlan(plan) {
+            notice = validationError
+            return
+        }
+        syncNow(conflictResolution: ICloudConflictResolution(files: plan.files))
+    }
+
     func syncNow(conflictChoice: ICloudConflictChoice? = nil) {
+        syncNow(conflictChoice: conflictChoice, conflictResolution: nil)
+    }
+
+    private func syncNow(conflictChoice: ICloudConflictChoice? = nil, conflictResolution: ICloudConflictResolution?) {
         guard !syncing else { return }
         guard settings.enabled else {
             notice = "Sync is disabled — enable it first."
@@ -258,6 +363,7 @@ final class ICloudSyncModel: ObservableObject {
         let sourceBefore = store.selectedProfile?.sourceBundleJSON
         let mainConf = passSettings.includesConf ? store.sourceBundle.mainConf : ""
         let (payload, skipped) = buildPayload()
+        let attemptedResolution = conflictChoice != nil || conflictResolution != nil
         let sourcesAreCurrent: @MainActor @Sendable () -> Bool = { [store] in
             store.selectedProfileID == profileBefore && store.selectedProfile?.sourceBundleJSON == sourceBefore &&
                 (store.selectedProfile?.iCloudAdoptedBatches ?? [:]) == batches &&
@@ -285,18 +391,9 @@ final class ICloudSyncModel: ObservableObject {
                 mainConf: mainConf,
                 discoverConf: passSettings.includesConf,
                 conflictChoice: conflictChoice,
+                conflictResolution: conflictResolution,
                 validateDownload: { name, data in
-                    switch name {
-                    case "nodes.txt":
-                        _ = try NodeFileImport.parse(data, allowEmpty: true, validate: ConfigModel.validateNode)
-                    case "policy.json", "subscriptions.json", AutomaticGroupSources.fileName: try ConfigStore.validateStructuredSource(name: name, data: data)
-                    default:
-                        if name.lowercased().hasSuffix(".conf") {
-                            var error: NSError?
-                            _ = MobilecoreParseConfContentJSON(String(decoding: data, as: UTF8.self), &error)
-                            if let error { throw error }
-                        }
-                    }
+                    try Self.validateICloudSourceData(name: name, data: data)
                 },
                 sourcesAreCurrent: { await sourcesAreCurrent() },
                 adoptedBatches: batches,
@@ -309,7 +406,16 @@ final class ICloudSyncModel: ObservableObject {
             )
             let effectiveSkipped = skipped.filter { name in !outcome.downloads.contains(where: { $0.name == name }) } + outcome.skipped
             status = outcome.status
-            if conflictChoice != nil, outcome.status.isConflict {
+            if outcome.status.isConflict {
+                conflictSnapshot = SyncConflictSnapshot(remoteLabel: "iCloud", files: outcome.conflictFiles)
+            } else if !attemptedResolution || {
+                if case .synced = outcome.status { return true }
+                if case .upToDate = outcome.status { return true }
+                return false
+            }() {
+                conflictSnapshot = nil
+            }
+            if attemptedResolution, outcome.status.isConflict {
                 notice = "The files changed since your last review. Choose which versions to keep again."
             } else if case .pending = outcome.status {
                 notice = nil

@@ -357,6 +357,220 @@ func TestSyncResolvedHandlesAbsentRemoteDeletionConflict(t *testing.T) {
 	}
 }
 
+func TestSyncConflictSnapshotIncludesLocalAndRemoteContentsAndMainConf(t *testing.T) {
+	store := &testS3ObjectStore{}
+	server := httptest.NewTLSServer(store)
+	defer server.Close()
+
+	settings := sourcesync.Settings{Enabled: true, Endpoint: server.URL, Region: "auto", Bucket: "bucket", Prefix: "sakamoto"}
+	creds := sourcesync.Credentials{AccessKey: "test-access", SecretKey: "test-secret"}
+	u, _ := settings.ObjectURL()
+
+	// Multi-kind conflict:
+	// - conf/device.conf vs conf/cloud.conf (main_conf conflict)
+	// - nodes.txt (both copies changed)
+	// - policy.json (remote removed known file)
+	store.seed(`{"version":1,"main_conf":"conf/cloud.conf","files":{"conf/cloud.conf":`+
+		quoteJSON(confCloud)+`,"nodes.txt":`+quoteJSON(nodeB)+`}}`, `"snap-etag-1"`)
+	base := sourcesync.Baseline{
+		Target:   u.String(),
+		MainConf: "conf/base.conf",
+		Hashes: map[string]string{
+			"nodes.txt":   sourcesync.Hash(nodeA),
+			"policy.json": sourcesync.Hash(`[{"match":"*.base.example","action":"direct"}]`),
+		},
+	}
+	local := sourcesync.Bundle{
+		Version:  1,
+		MainConf: "conf/device.conf",
+		Files: map[string]string{
+			"conf/device.conf": confDevice,
+			"nodes.txt":        nodeA + nodeB,
+			"policy.json":      `[{"match":"*.base.example","action":"direct"}]`,
+		},
+	}
+
+	_, err := sourcesync.Sync(context.Background(), settings, creds, local, base, server.Client())
+	var conflictErr *sourcesync.ConflictError
+	if !errors.As(err, &conflictErr) {
+		t.Fatalf("expected *ConflictError, got %v", err)
+	}
+	snap := conflictErr.Snapshot()
+	if snap.ETag != `"snap-etag-1"` {
+		t.Fatalf("expected snapshot ETag %q, got %q", `"snap-etag-1"`, snap.ETag)
+	}
+	if snap.MainConf == nil || snap.MainConf.Local != "conf/device.conf" || snap.MainConf.Remote != "conf/cloud.conf" {
+		t.Fatalf("expected MainConf conflict {conf/device.conf vs conf/cloud.conf}, got %+v", snap.MainConf)
+	}
+	wantFiles := []sourcesync.ConflictFile{
+		{Name: "conf/cloud.conf", HasLocal: false, Remote: confCloud, HasRemote: true},
+		{Name: "conf/device.conf", Local: confDevice, HasLocal: true, HasRemote: false},
+		{Name: "nodes.txt", Local: nodeA + nodeB, HasLocal: true, Remote: nodeB, HasRemote: true},
+		{Name: "policy.json", Local: `[{"match":"*.base.example","action":"direct"}]`, HasLocal: true, HasRemote: false},
+	}
+	if !reflect.DeepEqual(snap.Files, wantFiles) {
+		t.Fatalf("unexpected snapshot files:\ngot:  %+v\nwant: %+v", snap.Files, wantFiles)
+	}
+}
+
+func TestSyncWithResolutionSupportsPerFileAndCustomMergedContent(t *testing.T) {
+	store := &testS3ObjectStore{}
+	server := httptest.NewTLSServer(store)
+	defer server.Close()
+
+	settings := sourcesync.Settings{Enabled: true, Endpoint: server.URL, Region: "auto", Bucket: "bucket", Prefix: "sakamoto"}
+	creds := sourcesync.Credentials{AccessKey: "test-access", SecretKey: "test-secret"}
+	u, _ := settings.ObjectURL()
+
+	const confMerged = "[General]\nbypass-system = true\n[Rule]\nDOMAIN,device.example,PROXY\nDOMAIN,cloud.example,PROXY\nFINAL,DIRECT\n"
+	const subCloud = `[{"name":"CloudSub","url":"https://subs.example/feed","format":"auto"}]`
+
+	// conf/imported.conf and policy.json conflict; nodes.txt changed only on device; subscriptions.json changed only in cloud.
+	store.seed(`{"version":1,"main_conf":"conf/imported.conf","files":{"conf/imported.conf":`+
+		quoteJSON(confCloud)+`,"nodes.txt":`+quoteJSON(nodeA)+`,"policy.json":"[{\"match\":\"*.cloud.example\",\"action\":\"proxy\"}]","subscriptions.json":`+quoteJSON(subCloud)+`}}`, `"res-etag-1"`)
+
+	base := sourcesync.Baseline{
+		Target:   u.String(),
+		MainConf: "conf/imported.conf",
+		Hashes: map[string]string{
+			"conf/imported.conf": sourcesync.Hash(confBase),
+			"nodes.txt":          sourcesync.Hash(nodeA),
+			"policy.json":        sourcesync.Hash(`[{"match":"*.base.example","action":"direct"}]`),
+		},
+	}
+	local := sourcesync.Bundle{
+		Version:  1,
+		MainConf: "conf/imported.conf",
+		Files: map[string]string{
+			"conf/imported.conf": confDevice,
+			"nodes.txt":          nodeA + nodeB,
+			"policy.json":        `[{"match":"*.device.example","action":"direct"}]`,
+		},
+	}
+
+	// 1. Incomplete resolution (missing policy.json) still returns *ConflictError without uploading.
+	_, err := sourcesync.SyncWithResolution(context.Background(), settings, creds, local, base, sourcesync.Resolution{
+		Files: map[string]sourcesync.FileResolution{
+			"conf/imported.conf": {Action: sourcesync.ActionCustom, Content: confMerged},
+		},
+	}, `"res-etag-1"`, server.Client())
+	var partialConflict *sourcesync.ConflictError
+	if !errors.As(err, &partialConflict) {
+		t.Fatalf("expected *ConflictError for partial resolution, got %v", err)
+	}
+	if !reflect.DeepEqual(partialConflict.Conflicts, []string{"policy.json"}) {
+		t.Fatalf("expected remaining conflict [policy.json], got %v", partialConflict.Conflicts)
+	}
+	if store.puts != 0 {
+		t.Fatalf("partial resolution must not PUT, got %d", store.puts)
+	}
+
+	// 2. Invalid custom .conf (references missing relative include) fails validation before uploading.
+	_, err = sourcesync.SyncWithResolution(context.Background(), settings, creds, local, base, sourcesync.Resolution{
+		Files: map[string]sourcesync.FileResolution{
+			"conf/imported.conf": {Action: sourcesync.ActionCustom, Content: "[General]\ninclude = missing.conf\n[Rule]\nFINAL,DIRECT\n"},
+			"policy.json":        {Action: sourcesync.ActionUseCloud},
+		},
+	}, `"res-etag-1"`, server.Client())
+	if err == nil || !strings.Contains(err.Error(), "conf include missing") {
+		t.Fatalf("expected missing conf include error, got %v", err)
+	}
+	if store.puts != 0 {
+		t.Fatalf("invalid custom resolution must not PUT, got %d", store.puts)
+	}
+
+	// 3. Valid mixed resolution: custom merged conf + custom formatted policy.json, while preserving non-conflicting nodes.txt (local) & subscriptions.json (cloud).
+	res, err := sourcesync.SyncWithResolution(context.Background(), settings, creds, local, base, sourcesync.Resolution{
+		Files: map[string]sourcesync.FileResolution{
+			"conf/imported.conf": {Action: sourcesync.ActionCustom, Content: confMerged},
+			"policy.json": {
+				Action:  sourcesync.ActionCustom,
+				Content: "[\n  {\"action\": \"direct\", \"match\": \"*.device.example\"},\n  {\"action\": \"proxy\", \"match\": \"*.cloud.example\"}\n]",
+			},
+		},
+	}, `"res-etag-1"`, server.Client())
+	if err != nil {
+		t.Fatalf("SyncWithResolution valid mixed: %v", err)
+	}
+	if !res.Uploaded || store.puts != 1 {
+		t.Fatalf("expected 1 conditional PUT, uploaded=%v puts=%d", res.Uploaded, store.puts)
+	}
+	if res.Bundle.Files["conf/imported.conf"] != confMerged {
+		t.Fatalf("unexpected merged conf: %q", res.Bundle.Files["conf/imported.conf"])
+	}
+	wantCanonicalPolicy := `[{"match":"*.device.example","action":"direct"},{"match":"*.cloud.example","action":"proxy"}]`
+	if res.Bundle.Files["policy.json"] != wantCanonicalPolicy {
+		t.Fatalf("expected canonical merged policy %q, got %q", wantCanonicalPolicy, res.Bundle.Files["policy.json"])
+	}
+	if res.Bundle.Files["nodes.txt"] != nodeA+nodeB {
+		t.Fatalf("expected local non-conflicting nodes.txt update preserved, got %q", res.Bundle.Files["nodes.txt"])
+	}
+	if res.Bundle.Files["subscriptions.json"] != subCloud {
+		t.Fatalf("expected cloud non-conflicting subscriptions.json preserved, got %q", res.Bundle.Files["subscriptions.json"])
+	}
+	wantDownloads := []string{"conf/imported.conf", "policy.json", "subscriptions.json"}
+	if !reflect.DeepEqual(res.Downloads, wantDownloads) {
+		t.Fatalf("expected downloads %v (so mobile adopts custom edits too), got %v", wantDownloads, res.Downloads)
+	}
+}
+
+func TestSyncWithResolutionResolvesMainConfAndDeletionConflicts(t *testing.T) {
+	store := &testS3ObjectStore{}
+	server := httptest.NewTLSServer(store)
+	defer server.Close()
+
+	settings := sourcesync.Settings{Enabled: true, Endpoint: server.URL, Region: "auto", Bucket: "bucket", Prefix: "sakamoto"}
+	creds := sourcesync.Credentials{AccessKey: "test-access", SecretKey: "test-secret"}
+	u, _ := settings.ObjectURL()
+
+	// Remote has conf/mac.conf and deleted policy.json; local has conf/ios.conf and kept policy.json.
+	store.seed(`{"version":1,"main_conf":"conf/mac.conf","files":{"conf/mac.conf":`+quoteJSON(confCloud)+`}}`, `"main-etag-1"`)
+	base := sourcesync.Baseline{
+		Target:   u.String(),
+		MainConf: "conf/old.conf",
+		Hashes: map[string]string{
+			"policy.json": sourcesync.Hash(`[{"match":"*.old.example","action":"direct"}]`),
+		},
+	}
+	local := sourcesync.Bundle{
+		Version:  1,
+		MainConf: "conf/ios.conf",
+		Files: map[string]string{
+			"conf/ios.conf": confDevice,
+			"policy.json":   `[{"match":"*.old.example","action":"direct"}]`,
+		},
+	}
+
+	const editedMacConf = "[General]\nbypass-system = true\n[Rule]\nDOMAIN,edited-mac.example,PROXY\nFINAL,DIRECT\n"
+	res, err := sourcesync.SyncWithResolution(context.Background(), settings, creds, local, base, sourcesync.Resolution{
+		MainConf: "conf/mac.conf",
+		Files: map[string]sourcesync.FileResolution{
+			"conf/ios.conf": {Action: sourcesync.ActionDelete},
+			"conf/mac.conf": {Action: sourcesync.ActionCustom, Content: editedMacConf},
+			"policy.json":   {Action: sourcesync.ActionDelete},
+		},
+	}, `"main-etag-1"`, server.Client())
+	if err != nil {
+		t.Fatalf("SyncWithResolution main_conf + deletion: %v", err)
+	}
+	if res.Bundle.MainConf != "conf/mac.conf" {
+		t.Fatalf("expected MainConf conf/mac.conf, got %q", res.Bundle.MainConf)
+	}
+	if _, exists := res.Bundle.Files["conf/ios.conf"]; exists {
+		t.Fatalf("expected conf/ios.conf deleted, got %v", res.Bundle.Files)
+	}
+	if _, exists := res.Bundle.Files["policy.json"]; exists {
+		t.Fatalf("expected policy.json deleted, got %v", res.Bundle.Files)
+	}
+	if res.Bundle.Files["conf/mac.conf"] != editedMacConf {
+		t.Fatalf("expected edited conf/mac.conf, got %q", res.Bundle.Files["conf/mac.conf"])
+	}
+	wantDownloads := []string{"conf/ios.conf", "conf/mac.conf", "policy.json"}
+	if !reflect.DeepEqual(res.Downloads, wantDownloads) {
+		t.Fatalf("expected downloads %v (including deleted local keys so caller drops them), got %v", wantDownloads, res.Downloads)
+	}
+}
+
 func quoteJSON(s string) string {
 	replacer := strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`)
 	return `"` + replacer.Replace(s) + `"`

@@ -63,14 +63,8 @@ struct S3SettingsView: View {
                         .font(.footnote)
                         .foregroundStyle(.primary)
                     Button("Resolve conflicting files…") { resolveSyncConflict = true }
-                        .disabled(model.syncing || !model.settings.enabled)
-                        .confirmationDialog("Which copies do you want to keep?", isPresented: $resolveSyncConflict, titleVisibility: .visible) {
-                            Button("Replace device copies with S3 copies", role: .destructive) { model.syncNow(conflictChoice: .useCloud) }
-                            Button("Replace S3 copies with device copies", role: .destructive) { model.syncNow(conflictChoice: .useDevice) }
-                            Button("Cancel", role: .cancel) {}
-                        } message: {
-                            Text("This choice applies to: " + model.conflictNames.joined(separator: ", "))
-                        }
+                        .disabled(model.syncing || !model.settings.enabled || model.conflictSnapshot == nil)
+                        .accessibilityIdentifier("S3ResolveConflictsButton")
                 }
                 Text(model.notice)
                     .font(.footnote)
@@ -105,6 +99,20 @@ struct S3SettingsView: View {
             }
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
+        }
+        .sheet(isPresented: $resolveSyncConflict) {
+            if let snapshot = model.conflictSnapshot {
+                SyncConflictResolverView(
+                    snapshot: snapshot,
+                    allowDeletion: true,
+                    isSyncing: model.syncing,
+                    hasActiveConflict: model.hasConflict,
+                    statusMessage: model.notice,
+                    validateFile: { name, content in model.validateEditedFile(name: name, content: content) },
+                    validatePlan: { plan in model.validateResolutionPlan(plan) },
+                    onApply: { plan in model.resolveConflict(plan) }
+                )
+            }
         }
     }
 

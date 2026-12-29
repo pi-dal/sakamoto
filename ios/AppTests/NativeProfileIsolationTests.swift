@@ -1577,6 +1577,42 @@ final class NativeProfileIsolationTests: XCTestCase {
         XCTAssertEqual(page.notice, "Synced 1 source files")
         XCTAssertTrue((store.sourceBundle.files["conf/imported.conf"] ?? "").contains("cloud-v3.example"))
 
+        // 6b. Trigger a fourth conflict and resolve with custom merged .conf (keeping both device-v3 and cloud-v4 rules).
+        try Data("cloud-v4".utf8).write(to: docs.appendingPathComponent("s3-conf-mutate-4"))
+        let deviceV3 = "[General]\ndns-server = 192.0.2.53\ninclude = nested/leaf.conf\n[Rule]\nDOMAIN,device-v3.example,PROXY\nFINAL,DIRECT\n"
+        try store.commitImportedConfFiles(
+            main: "conf/imported.conf",
+            files: [
+                "conf/imported.conf": deviceV3,
+                "conf/nested/leaf.conf": importedLeaf,
+            ],
+            source: ImportedSource(displaySource: "Clipboard", content: deviceV3)
+        )
+        page.syncNow()
+        try await waitUntil { !page.syncing }
+        let liveSnapshot = try XCTUnwrap(page.conflictSnapshot)
+        XCTAssertEqual(liveSnapshot.files.map(\.name), ["conf/imported.conf"])
+        let liveFile = try XCTUnwrap(liveSnapshot.files.first)
+        let liveDiff = SyncConflictDiff.analyze(
+            device: try XCTUnwrap(liveFile.localContent),
+            cloud: try XCTUnwrap(liveFile.remoteContent)
+        )
+        let liveHunks = liveDiff.segments.compactMap { seg -> (Int, DiffHunkChoice)? in
+            guard case .conflict = seg.kind else { return nil }
+            return (seg.id, .bothDeviceFirst)
+        }
+        let customMerged = liveDiff.assemble(choices: Dictionary(uniqueKeysWithValues: liveHunks))
+        let customPlan = SyncConflictResolutionPlan(files: ["conf/imported.conf": .custom(customMerged)])
+        XCTAssertNil(page.validateResolutionPlan(customPlan))
+        page.resolveConflict(customPlan)
+        try await waitUntil { !page.syncing }
+        XCTAssertNil(page.conflictSnapshot)
+        XCTAssertTrue(page.conflictNames.isEmpty)
+        XCTAssertEqual(page.notice, "Synced 1 source files; uploaded changes")
+        let adoptedMerged = store.sourceBundle.files["conf/imported.conf"] ?? ""
+        XCTAssertTrue(adoptedMerged.contains("DOMAIN,device-v3.example,PROXY"), adoptedMerged)
+        XCTAssertTrue(adoptedMerged.contains("DOMAIN,cloud-v4.example,PROXY"), adoptedMerged)
+
         // 7. Device-local rule conf (includeConf = false) keeps local conf separate from remote conf/server.conf.
         page.settings.prefix = "conf-local"
         page.settings.includeConf = false

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -31,12 +32,13 @@ func SyncSourcesS3JSON(settings, credentials, local, baseline string) (string, e
 
 // S3SyncRequest binds the caller's lifetime to both signed HTTP requests.
 type S3SyncRequest struct {
-	ctx           context.Context
-	cancel        context.CancelFunc
-	client        *http.Client
-	mu            sync.Mutex
-	conflictETag  string
-	conflictNames string
+	ctx              context.Context
+	cancel           context.CancelFunc
+	client           *http.Client
+	mu               sync.Mutex
+	conflictETag     string
+	conflictNames    string
+	conflictSnapshot string
 }
 
 func NewS3SyncRequest() *S3SyncRequest {
@@ -58,8 +60,14 @@ func (r *S3SyncRequest) ConflictNamesJSON() string {
 	return r.conflictNames
 }
 
+func (r *S3SyncRequest) ConflictSnapshotJSON() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.conflictSnapshot
+}
+
 func (r *S3SyncRequest) Run(settings, credentials, local, baseline string) (string, error) {
-	return r.run(settings, credentials, local, baseline, sourcesync.ChoiceNone, "")
+	return r.run(settings, credentials, local, baseline, sourcesync.Resolution{}, "")
 }
 
 func (r *S3SyncRequest) RunWithChoice(settings, credentials, local, baseline, choice, reviewedETag string) (string, error) {
@@ -67,14 +75,23 @@ func (r *S3SyncRequest) RunWithChoice(settings, credentials, local, baseline, ch
 	if parsed != sourcesync.ChoiceUseDevice && parsed != sourcesync.ChoiceUseCloud {
 		return "", errors.New("invalid S3 conflict resolution choice")
 	}
-	return r.run(settings, credentials, local, baseline, parsed, reviewedETag)
+	return r.run(settings, credentials, local, baseline, sourcesync.Resolution{Choice: parsed}, reviewedETag)
 }
 
-func (r *S3SyncRequest) run(settings, credentials, local, baseline string, choice sourcesync.ConflictChoice, reviewedETag string) (string, error) {
+func (r *S3SyncRequest) RunWithResolution(settings, credentials, local, baseline, resolutionJSON, reviewedETag string) (string, error) {
+	var res sourcesync.Resolution
+	if json.Unmarshal([]byte(resolutionJSON), &res) != nil || res.IsEmpty() || reviewedETag == "" {
+		return "", errors.New("invalid S3 conflict resolution request")
+	}
+	return r.run(settings, credentials, local, baseline, res, reviewedETag)
+}
+
+func (r *S3SyncRequest) run(settings, credentials, local, baseline string, res sourcesync.Resolution, reviewedETag string) (string, error) {
 	defer r.Cancel()
 	r.mu.Lock()
 	r.conflictETag = ""
 	r.conflictNames = ""
+	r.conflictSnapshot = ""
 	r.mu.Unlock()
 	var s sourcesync.Settings
 	var c sourcesync.Credentials
@@ -89,14 +106,16 @@ func (r *S3SyncRequest) run(settings, credentials, local, baseline string, choic
 	if err != nil {
 		return "", err
 	}
-	result, err := sourcesync.SyncResolved(r.ctx, s, c, bundle, base, choice, reviewedETag, r.client)
+	result, err := sourcesync.SyncWithResolution(r.ctx, s, c, bundle, base, res, reviewedETag, r.client)
 	if err != nil {
 		var conflictErr *sourcesync.ConflictError
 		if errors.As(err, &conflictErr) {
 			namesJSON, _ := json.Marshal(conflictErr.Conflicts)
+			snapJSON, _ := json.Marshal(conflictErr.Snapshot())
 			r.mu.Lock()
 			r.conflictETag = conflictErr.ETag
 			r.conflictNames = string(namesJSON)
+			r.conflictSnapshot = string(snapJSON)
 			r.mu.Unlock()
 		}
 		return "", err
@@ -106,3 +125,13 @@ func (r *S3SyncRequest) run(settings, credentials, local, baseline string, choic
 }
 
 func ValidateSourceBundleJSON(raw string) error { _, err := sourcesync.Decode(raw); return err }
+
+// ValidateSourceFile checks a single syncable source file (supporting both
+// S3's conf/-prefixed and iCloud's unprefixed relative .conf names).
+func ValidateSourceFile(name, content string) error {
+	normalized := name
+	if strings.HasSuffix(strings.ToLower(normalized), ".conf") && !strings.HasPrefix(normalized, "conf/") {
+		normalized = "conf/" + normalized
+	}
+	return sourcesync.ValidateFile(normalized, content)
+}
