@@ -40,7 +40,15 @@ s3:
   prefix: sakamoto
 ```
 
-Access/secret keys and session tokens live in private `s3-credentials.json` (0600), not in the sidecar or cloud source bundle. The watcher runs a sync pass every minute while enabled. By default it does not regenerate or restart a running tunnel after a download: use **Config → Regenerate** and reconnect when ready. Set desktop-only `s3_auto_apply: true` in `sakamoto.yaml` to apply downloaded source changes automatically. The watcher then invokes the supervisor's checked regenerate-and-reconnect path in the background only when a download changed local sources; uploads and up-to-date passes never reconnect. Validation and rollback remain owned by the supervisor, and a rolled-back or failed attempt is reported as an error. Manual TUI sync remains explicit.
+Access/secret keys and session tokens live in private `s3-credentials.json` (0600), not in the sidecar or cloud source bundle. The watcher syncs once a minute while enabled. By default, use **Config → Regenerate** and reconnect to apply downloads. Manual TUI sync always leaves this step to you.
+
+### Automatic apply on desktop
+
+Set the top-level option `s3_auto_apply: true` in `sakamoto.yaml` to regenerate and reconnect a running tunnel after a download changes local sources. Upload-only and up-to-date passes leave the tunnel alone.
+
+The watcher checks the opt-in when sync starts, when it saves the downloaded sources and again before requesting a restart. If you turn off sync or auto-apply, or the settings become unreadable, it skips the queued restart. A stopped or disconnecting tunnel stays disconnected. To use the downloaded sources later, regenerate and connect manually.
+
+The background service must support conditional restarts. If you see `service_upgrade_required`, update the service or apply manually. The service validates the new configuration and handles rollback. A rollback or failed verification produces an error. Check the connection status before relying on the tunnel.
 
 ## iOS and Android
 

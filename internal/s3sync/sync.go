@@ -201,11 +201,16 @@ func Export(cfg *config.Config) (sourcesync.Bundle, error) {
 	return b, b.Validate()
 }
 
+// DownloadedManualMessage instructs manual apply when background auto-apply is not queued.
+const DownloadedManualMessage = "Sources downloaded from S3; regenerate and reconnect to apply"
+
 // SyncReport describes what a completed sync changed. Downloaded is true when
 // the local source inputs changed and a regeneration is needed to apply them.
+// S3AutoApply carries the s3_auto_apply opt-in observed when adopting sources.
 type SyncReport struct {
-	Messages   []string
-	Downloaded bool
+	Messages    []string
+	Downloaded  bool
+	S3AutoApply bool
 }
 
 // Sync saves a baseline only after every merged source is adopted. Conf files
@@ -356,11 +361,16 @@ func syncWithClient(ctx context.Context, cfgPath string, client *http.Client) (S
 	if result.Uploaded {
 		messages = append(messages, "Source bundle uploaded to S3")
 	}
-	if len(result.Downloads) > 0 || confChanged {
-		messages = append(messages, "Sources downloaded from S3; regenerate and reconnect to apply")
+	downloaded := len(result.Downloads) > 0 || confChanged
+	if downloaded {
+		messages = append(messages, DownloadedManualMessage)
 	}
 	if len(messages) == 0 {
 		messages = append(messages, "S3 sources are up to date")
 	}
-	return SyncReport{Messages: messages, Downloaded: len(result.Downloads) > 0 || confChanged}, nil
+	return SyncReport{
+		Messages:    messages,
+		Downloaded:  downloaded,
+		S3AutoApply: latest.S3AutoApply,
+	}, nil
 }

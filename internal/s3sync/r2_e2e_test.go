@@ -322,3 +322,57 @@ func hasConf(b sourcesync.Bundle) bool {
 	}
 	return false
 }
+
+func TestS3SyncReportCarriesAdoptionAutoApply(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		start, adoption bool
+	}{
+		{"opted in", true, true},
+		{"revoked during GET", true, false},
+		{"enabled during GET", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "sakamoto.yaml")
+			r2 := &fakeR2{etag: `"v1"`, object: []byte(`{"version":1,"files":{"policy.json":"[]"}}`)}
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if req.Method == "GET" && tc.start != tc.adoption {
+					edited, err := config.Load(path)
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					edited.S3AutoApply = tc.adoption
+					if err := edited.Save(path); err != nil {
+						t.Error(err)
+					}
+				}
+				r2.ServeHTTP(w, req)
+			}))
+			defer server.Close()
+			cfg := config.Default()
+			cfg.NodesFile = filepath.Join(dir, "nodes.txt")
+			cfg.ConfPath = ""
+			cfg.S3 = sourcesync.Settings{Enabled: true, Endpoint: server.URL, Region: "auto", Bucket: "sakamoto-sync", Prefix: "sakamoto"}
+			cfg.S3AutoApply = tc.start
+			if err := cfg.Save(path); err != nil {
+				t.Fatal(err)
+			}
+			if err := SaveCredentials(dir, sourcesync.Credentials{AccessKey: "r2-access", SecretKey: "r2-secret-value"}); err != nil {
+				t.Fatal(err)
+			}
+			report, err := syncWithClient(t.Context(), path, server.Client())
+			if err != nil {
+				t.Fatal(err)
+			}
+			after, err := config.Load(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !report.Downloaded || report.S3AutoApply != tc.adoption || after.S3AutoApply != tc.adoption {
+				t.Fatalf("report=%+v saved opt-in=%t, want download with opt-in=%t", report, after.S3AutoApply, tc.adoption)
+			}
+		})
+	}
+}

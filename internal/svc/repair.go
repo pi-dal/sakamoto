@@ -15,10 +15,11 @@ import (
 )
 
 type RepairOptions struct {
-	CheckOnly  bool `json:"check_only,omitempty"`
-	Restart    bool `json:"restart,omitempty"`
-	Fallback   bool `json:"fallback,omitempty"`
-	Regenerate bool `json:"regenerate,omitempty"`
+	CheckOnly     bool `json:"check_only,omitempty"`
+	Restart       bool `json:"restart,omitempty"`
+	Fallback      bool `json:"fallback,omitempty"`
+	Regenerate    bool `json:"regenerate,omitempty"`
+	OnlyIfRunning bool `json:"only_if_running,omitempty"` // Automatic repairs must respect a deliberate disconnect.
 }
 
 func (o RepairOptions) Validate() error {
@@ -83,6 +84,14 @@ func (s *Server) repair(ctx context.Context, options RepairOptions) (result Repa
 	s.mu.Lock()
 	child, gen, running := s.child, s.restarts, s.runningLocked()
 	oldDone := s.childDone
+	// A disconnect marks stopRequested before waiting for the lifecycle lock.
+	// Do not compete with it even if the child is still alive.
+	if options.OnlyIfRunning && (!running || s.stopRequested) {
+		s.mu.Unlock()
+		result.State = "stopped"
+		result.Detail = "core is stopped or disconnecting"
+		return
+	}
 	if !options.CheckOnly {
 		s.repairing = true
 	}

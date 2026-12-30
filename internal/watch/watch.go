@@ -163,6 +163,26 @@ func (w *Watcher) queueS3Apply() {
 	}
 }
 
+func (w *Watcher) handleS3Report(optedIn bool, report s3sync.SyncReport) {
+	queueApply := optedIn && report.S3AutoApply && report.Downloaded
+	for _, message := range report.Messages {
+		if queueApply && message == s3sync.DownloadedManualMessage {
+			message = "Sources downloaded from S3; automatic apply queued"
+		}
+		w.emit("info", "S3: %s", message)
+	}
+	if queueApply {
+		w.queueS3Apply()
+	}
+}
+
+func orUnknown(v string) string {
+	if v == "" {
+		return "unknown"
+	}
+	return v
+}
+
 // applyS3Loop uses the supervisor's checked regeneration path. It is a separate
 // worker so DNS/TUN reconciliation is not blocked during core verification, and
 // the supervisor retains ownership of validation and rollback.
@@ -175,11 +195,29 @@ func (w *Watcher) applyS3Loop(ctx context.Context) {
 			if w.repairFn == nil {
 				continue
 			}
-			repairCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
-			result, err := w.repairFn(repairCtx, w.cfgPath, svc.RepairOptions{Regenerate: true, Restart: true})
-			cancel()
+			cfg, err := config.Load(w.cfgPath)
 			if err != nil {
-				w.emit("error", "S3 auto-apply failed; previous configuration remains active: %v", err)
+				w.emit("error", "S3 auto-apply skipped: cannot reload configuration: %v", err)
+				continue
+			}
+			if !cfg.S3.Enabled || !cfg.S3AutoApply {
+				w.emit("info", "S3 auto-apply skipped: sync or automatic apply was disabled")
+				continue
+			}
+			repairCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+			result, err := w.repairFn(repairCtx, w.cfgPath, svc.RepairOptions{
+				Regenerate:    true,
+				Restart:       true,
+				OnlyIfRunning: true,
+			})
+			cancel()
+			if result.Problem == "core_stopped" {
+				w.emit("info", "S3 sources staged while core is stopped; regenerate and connect to apply")
+				continue
+			}
+			if err != nil {
+				w.emit("error", "S3 auto-apply failed (state=%s stage=%s problem=%s): %v",
+					orUnknown(result.State), orUnknown(result.Stage), orUnknown(result.Problem), err)
 				continue
 			}
 			if result.Verified && result.Action == "regenerated" {
@@ -275,16 +313,11 @@ func (w *Watcher) proxyLoop(ctx context.Context) {
 		if err == nil {
 			if cfg.S3.Enabled && time.Since(lastS3Sync) >= time.Minute {
 				lastS3Sync = time.Now()
-				report, e := s3sync.Sync(ctx, w.cfgPath)
-				if e != nil {
-					w.emit("error", "S3 sync failed: %v", e)
+				report, err := s3sync.Sync(ctx, w.cfgPath)
+				if err != nil {
+					w.emit("error", "S3 sync failed: %v", err)
 				} else {
-					for _, message := range report.Messages {
-						w.emit("info", "S3: %s", message)
-					}
-					if cfg.S3AutoApply && report.Downloaded {
-						w.queueS3Apply()
-					}
+					w.handleS3Report(cfg.S3AutoApply, report)
 				}
 			}
 			if cfg.ICloud.Enabled && time.Since(lastSync) >= time.Minute {

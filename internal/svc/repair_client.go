@@ -18,6 +18,13 @@ import (
 	"github.com/pi-dal/sakamoto/internal/sysdns"
 )
 
+const runningRepairCapability = "repair-only-if-running-v1"
+
+func runningRepairUnsupported() (RepairResult, error) {
+	result := RepairResult{State: "failed", Action: "none", Stage: "prepare", Problem: "service_upgrade_required", UpgradeRequired: true, Detail: "update the background service to support repair only while connected"}
+	return result, errors.New(result.Detail)
+}
+
 var ErrSupervisorUnavailable = errors.New("supervisor unavailable")
 
 // RepairAt uses the supervisor's serialized repair when available. Older
@@ -33,7 +40,7 @@ func RepairAt(ctx context.Context, cfgPath string, options RepairOptions) (Repai
 			}
 		}
 	}
-	if options.Fallback || options.Regenerate {
+	if options.Fallback || options.Regenerate || options.OnlyIfRunning {
 		infoCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 		reply, err := SendToContext(infoCtx, filepath.Join(filepath.Dir(cfgPath), SockName), "info")
 		cancel()
@@ -44,6 +51,9 @@ func RepairAt(ctx context.Context, cfgPath string, options RepairOptions) (Repai
 			Capabilities []string `json:"capabilities"`
 		}
 		_ = json.Unmarshal([]byte(reply), &info)
+		if options.OnlyIfRunning && !slices.Contains(info.Capabilities, runningRepairCapability) {
+			return runningRepairUnsupported()
+		}
 		available, chainAvailable := false, false
 		for _, capability := range info.Capabilities {
 			if capability == ChainExitCapability {
@@ -75,6 +85,11 @@ func RepairAt(ctx context.Context, cfgPath string, options RepairOptions) (Repai
 	}
 	var result RepairResult
 	if strings.HasPrefix(reply, "unknown:") {
+		// A supervisor replacement between info and repair must not turn a
+		// conditional restart into an unconditional legacy connect.
+		if options.OnlyIfRunning {
+			return runningRepairUnsupported()
+		}
 		return repairLegacy(ctx, cfgPath, options)
 	}
 	if err = json.Unmarshal([]byte(reply), &result); err != nil {
