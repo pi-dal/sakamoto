@@ -255,7 +255,15 @@ final class S3SyncModel: ObservableObject {
             }
         }
         if snapshot.mainConfConflict != nil, let selectedMain = plan.selectedMainConf {
-            candidate.mainConf = selectedMain.hasPrefix("conf/") ? selectedMain : "conf/" + selectedMain
+            let trimmed = selectedMain.trimmingCharacters(in: .whitespacesAndNewlines)
+            candidate.mainConf = trimmed.isEmpty ? "" : (trimmed.hasPrefix("conf/") ? trimmed : "conf/" + trimmed)
+        } else if !candidate.mainConf.isEmpty,
+                  candidate.files[candidate.mainConf] == nil,
+                  let mainEntry = snapshot.files.first(where: { $0.name == candidate.mainConf }),
+                  mainEntry.remoteContent == nil {
+            // Remote already removed or replaced local mainConf without a 3-way main_conf
+            // conflict (base.mainConf == local.mainConf); accepting that removal is valid.
+            candidate.mainConf = ""
         }
         if !candidate.mainConf.isEmpty {
             guard candidate.files[candidate.mainConf] != nil else {

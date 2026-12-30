@@ -59,27 +59,185 @@ public enum SyncSourceCombiner {
     }
 
     /// Concise human-readable item count for conflict cards ("312 rules", "4 nodes", ...).
+    /// Uses single-pass UTF-8 scanning so multi-thousand-line files take <1 ms without full AST parsing.
     public static func itemSummary(fileName: String, content: String) -> String {
         switch SyncSourceKind.classify(fileName) {
         case .conf:
-            let count = SyncConfDocument.parse(single: content).rules.count
+            let count = fastCountConfRules(content)
             return count == 1 ? "1 rule" : "\(count) rules"
         case .nodes:
-            let count = SyncNodesDocument.parse(single: content).items.count
+            let count = fastCountNonCommentLines(content)
             return count == 1 ? "1 node" : "\(count) nodes"
         case .policy:
-            let count = (try? SyncPolicyDocument.parse(single: content).items.count) ?? 0
+            let count = fastCountJSONArray(content)
             return count == 1 ? "1 rule" : "\(count) rules"
         case .subscriptions:
-            let count = (try? SyncSubscriptionsDocument.parse(single: content).items.count) ?? 0
+            let count = fastCountJSONArray(content)
             return count == 1 ? "1 feed" : "\(count) feeds"
         case .groups:
-            let count = (try? SyncGroupsDocument.parse(single: content).items.count) ?? 0
+            let count = fastCountGroupsExclusions(content)
             return count == 1 ? "1 exclusion" : "\(count) exclusions"
         case .other:
-            let lines = content.split(separator: "\n", omittingEmptySubsequences: false).count
+            let lines = fastCountTotalLines(content)
             return lines == 1 ? "1 line" : "\(lines) lines"
         }
+    }
+
+    public static func fastCountConfRules(_ content: String) -> Int {
+        var inRuleSection = false
+        var count = 0
+        let utf8 = content.utf8
+        var lineStart = utf8.startIndex
+        let end = utf8.endIndex
+
+        while lineStart < end {
+            var lineEnd = lineStart
+            while lineEnd < end && utf8[lineEnd] != 0x0A {
+                lineEnd = utf8.index(after: lineEnd)
+            }
+            // Trim leading/trailing ASCII whitespace & CR
+            var s = lineStart
+            var e = lineEnd
+            if s == utf8.startIndex && utf8.count >= 3 {
+                // UTF-8 BOM (EF BB BF)
+                let b1 = utf8.index(after: s)
+                let b2 = utf8.index(after: b1)
+                if utf8[s] == 0xEF && utf8[b1] == 0xBB && utf8[b2] == 0xBF {
+                    s = utf8.index(after: b2)
+                }
+            }
+            while s < e && (utf8[s] == 0x20 || utf8[s] == 0x09 || utf8[s] == 0x0D) {
+                s = utf8.index(after: s)
+            }
+            while e > s {
+                let prev = utf8.index(before: e)
+                if utf8[prev] == 0x20 || utf8[prev] == 0x09 || utf8[prev] == 0x0D {
+                    e = prev
+                } else {
+                    break
+                }
+            }
+            if s < e {
+                let first = utf8[s]
+                if first == 0x5B { // '['
+                    // Strip trailing inline comment if any before checking ']'
+                    var headerEnd = e
+                    var cur = s
+                    while cur < e {
+                        if utf8[cur] == 0x20 || utf8[cur] == 0x09 {
+                            let n1 = utf8.index(after: cur)
+                            if n1 < e && utf8[n1] == 0x2F {
+                                let n2 = utf8.index(after: n1)
+                                if n2 < e && utf8[n2] == 0x2F {
+                                    headerEnd = cur
+                                    break
+                                }
+                            }
+                        }
+                        cur = utf8.index(after: cur)
+                    }
+                    while headerEnd > s {
+                        let prev = utf8.index(before: headerEnd)
+                        if utf8[prev] == 0x20 || utf8[prev] == 0x09 {
+                            headerEnd = prev
+                        } else {
+                            break
+                        }
+                    }
+                    let lastIdx = utf8.index(before: headerEnd)
+                    if lastIdx > s && utf8[lastIdx] == 0x5D { // ']'
+                        let innerStart = utf8.index(after: s)
+                        let headerName = String(content[innerStart..<lastIdx]).trimmingCharacters(in: .whitespaces).lowercased()
+                        inRuleSection = (headerName == "rule")
+                    }
+                } else if inRuleSection && first != 0x23 && first != 0x3B { // not '#' or ';'
+                    var isComment = false
+                    if first == 0x2F {
+                        let n1 = utf8.index(after: s)
+                        if n1 < e && utf8[n1] == 0x2F { isComment = true }
+                    }
+                    if !isComment {
+                        // Exclude FINAL,... from rule count (matches SyncConfDocument.rules.count)
+                        var isFinal = false
+                        let finalBytes: [UInt8] = [0x46, 0x49, 0x4E, 0x41, 0x4C] // FINAL
+                        var cursor = s
+                        var matched = 0
+                        while cursor < e && matched < 5 {
+                            let ch = utf8[cursor] & ~0x20 // ASCII uppercase
+                            if ch != finalBytes[matched] { break }
+                            matched += 1
+                            cursor = utf8.index(after: cursor)
+                        }
+                        if matched == 5 {
+                            while cursor < e && (utf8[cursor] == 0x20 || utf8[cursor] == 0x09) {
+                                cursor = utf8.index(after: cursor)
+                            }
+                            if cursor < e && utf8[cursor] == 0x2C { // ','
+                                isFinal = true
+                            }
+                        }
+                        if !isFinal {
+                            // Verify it has at least one comma (valid rule shape)
+                            var comma = s
+                            while comma < e {
+                                if utf8[comma] == 0x2C {
+                                    count += 1
+                                    break
+                                }
+                                comma = utf8.index(after: comma)
+                            }
+                        }
+                    }
+                }
+            }
+            lineStart = lineEnd < end ? utf8.index(after: lineEnd) : end
+        }
+        return count
+    }
+
+    private static func fastCountNonCommentLines(_ content: String) -> Int {
+        var count = 0
+        let utf8 = content.utf8
+        var i = utf8.startIndex
+        let end = utf8.endIndex
+        while i < end {
+            var lineEnd = i
+            while lineEnd < end && utf8[lineEnd] != 0x0A {
+                lineEnd = utf8.index(after: lineEnd)
+            }
+            var s = i
+            while s < lineEnd && (utf8[s] == 0x20 || utf8[s] == 0x09 || utf8[s] == 0x0D) {
+                s = utf8.index(after: s)
+            }
+            if s < lineEnd && utf8[s] != 0x23 {
+                count += 1
+            }
+            i = lineEnd < end ? utf8.index(after: lineEnd) : end
+        }
+        return count
+    }
+
+    private static func fastCountTotalLines(_ content: String) -> Int {
+        guard !content.isEmpty else { return 0 }
+        var newlines = 0
+        for b in content.utf8 where b == 0x0A { newlines += 1 }
+        return content.utf8.last == 0x0A ? max(1, newlines) : (newlines + 1)
+    }
+
+    private static func fastCountJSONArray(_ content: String) -> Int {
+        guard let data = content.data(using: .utf8),
+              let arr = (try? JSONSerialization.jsonObject(with: data)) as? [Any] else {
+            return 0
+        }
+        return arr.count
+    }
+
+    private static func fastCountGroupsExclusions(_ content: String) -> Int {
+        guard let data = content.data(using: .utf8),
+              let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: [Any]] else {
+            return 0
+        }
+        return dict.values.reduce(0) { $0 + $1.count }
     }
 
     /// Pretty-print structured JSON before opening the Advanced Raw Text fallback.
@@ -219,16 +377,28 @@ public struct SyncConfDocument: Equatable, Sendable {
     }
 
     private static func splitInlineComment(_ raw: String) -> (code: String, comment: String?) {
-        // Mirror pkg/mobileconf/document.go (`\s//`) so https:// inside RULE-SET survives.
-        let chars = Array(raw)
-        if chars.count >= 3 {
-            for idx in 0..<(chars.count - 2) {
-                if chars[idx].isWhitespace && chars[idx + 1] == "/" && chars[idx + 2] == "/" {
-                    let code = String(chars[0..<idx]).trimmingCharacters(in: .whitespaces)
-                    let comment = String(chars[(idx + 3)..<chars.count])
-                    return (code, comment)
+        // Mirror pkg/mobileconf/document.go (`\s//`) via zero-allocation UTF-8 scan so https:// survives.
+        let utf8 = raw.utf8
+        guard utf8.count >= 3 else {
+            return (raw.trimmingCharacters(in: .whitespaces), nil)
+        }
+        var idx = utf8.startIndex
+        let end = utf8.endIndex
+        while idx < end {
+            let b0 = utf8[idx]
+            if b0 == 0x20 || b0 == 0x09 {
+                let n1 = utf8.index(after: idx)
+                if n1 < end && utf8[n1] == 0x2F {
+                    let n2 = utf8.index(after: n1)
+                    if n2 < end && utf8[n2] == 0x2F {
+                        let n3 = utf8.index(after: n2)
+                        let code = String(raw[..<idx]).trimmingCharacters(in: .whitespaces)
+                        let comment = String(raw[n3...])
+                        return (code, comment)
+                    }
                 }
             }
+            idx = utf8.index(after: idx)
         }
         return (raw.trimmingCharacters(in: .whitespaces), nil)
     }
@@ -1148,7 +1318,7 @@ public extension SyncConflictSnapshot {
                     name: file.name,
                     source: .device,
                     content: local,
-                    ruleCount: SyncConfDocument.parse(single: local).rules.count
+                    ruleCount: SyncSourceCombiner.fastCountConfRules(local)
                 ))
             }
             if let remote = file.remoteContent {
@@ -1156,7 +1326,7 @@ public extension SyncConflictSnapshot {
                     name: file.name,
                     source: .cloud,
                     content: remote,
-                    ruleCount: SyncConfDocument.parse(single: remote).rules.count
+                    ruleCount: SyncSourceCombiner.fastCountConfRules(remote)
                 ))
             }
         }
@@ -1283,6 +1453,273 @@ public extension SyncConflictResolutionPlan {
         }
         for file in snapshot.nonConfFiles {
             try combineSingleFile(file, allowDeletion: allowDeletion)
+        }
+    }
+}
+
+// MARK: - 7. Unified 1:1 Conflict Units (Fast Overview + Deterministic Selection)
+
+public enum SyncUnitChoice: String, Hashable, Sendable {
+    case device
+    case cloud
+    case combine
+    case delete
+}
+
+public struct SyncConflictUnit: Identifiable, Equatable, Sendable {
+    public enum Kind: Equatable, Sendable {
+        case singleFile(SyncConflictFile)
+        case confPair(deviceFile: SyncConflictFile, cloudFile: SyncConflictFile)
+    }
+
+    public let id: String
+    public let kind: Kind
+    public let title: String
+    public let categoryLabel: String
+    public let countsSubtitle: String
+    public let availableChoices: [SyncUnitChoice]
+    public let canEditItems: Bool
+}
+
+public extension SyncConflictSnapshot {
+    /// Partition the snapshot into 1:1 visible rows so every visible row corresponds
+    /// deterministically to plan completion, with lightweight O(N) byte-scanned counts.
+    func conflictUnits(allowDeletion: Bool) -> [SyncConflictUnit] {
+        var units: [SyncConflictUnit] = []
+        var pairedNames = Set<String>()
+
+        if let main = mainConfConflict,
+           !main.localMainConf.isEmpty,
+           !main.remoteMainConf.isEmpty,
+           main.localMainConf != main.remoteMainConf,
+           let dFile = files.first(where: { $0.name == main.localMainConf && $0.localContent != nil && $0.remoteContent == nil }),
+           let cFile = files.first(where: { $0.name == main.remoteMainConf && $0.localContent == nil && $0.remoteContent != nil }) {
+            pairedNames.insert(dFile.name)
+            pairedNames.insert(cFile.name)
+            let dBase = URL(fileURLWithPath: dFile.name).lastPathComponent
+            let cBase = URL(fileURLWithPath: cFile.name).lastPathComponent
+            let dSummary = SyncSourceCombiner.itemSummary(fileName: dFile.name, content: dFile.localContent ?? "")
+            let cSummary = SyncSourceCombiner.itemSummary(fileName: cFile.name, content: cFile.remoteContent ?? "")
+            units.append(SyncConflictUnit(
+                id: "pair:\(dFile.name)|\(cFile.name)",
+                kind: .confPair(deviceFile: dFile, cloudFile: cFile),
+                title: "\(dBase) ↔ \(cBase)",
+                categoryLabel: "Rules",
+                countsSubtitle: "iPhone: \(dSummary) · \(remoteLabel): \(cSummary)",
+                availableChoices: [.device, .cloud, .combine],
+                canEditItems: true
+            ))
+        }
+
+        for file in files where !pairedNames.contains(file.name) {
+            let sourceKind = SyncSourceKind.classify(file.name)
+            let title: String
+            let category: String
+            switch sourceKind {
+            case .conf:
+                title = URL(fileURLWithPath: file.name).lastPathComponent
+                category = "Rules"
+            case .nodes:
+                title = "Manual nodes"
+                category = "nodes.txt"
+            case .policy:
+                title = "Custom overrides"
+                category = "policy.json"
+            case .subscriptions:
+                title = "Subscriptions"
+                category = "subscriptions.json"
+            case .groups:
+                title = "Group exclusions"
+                category = "groups.json"
+            case .other:
+                title = file.name
+                category = "File"
+            }
+
+            let subtitle: String
+            let choices: [SyncUnitChoice]
+            switch (file.localContent, file.remoteContent) {
+            case (let l?, let r?):
+                let lSum = SyncSourceCombiner.itemSummary(fileName: file.name, content: l)
+                let rSum = SyncSourceCombiner.itemSummary(fileName: file.name, content: r)
+                subtitle = "iPhone: \(lSum) · \(remoteLabel): \(rSum)"
+                choices = [.device, .cloud, .combine]
+            case (let l?, nil):
+                let lSum = SyncSourceCombiner.itemSummary(fileName: file.name, content: l)
+                subtitle = "iPhone: \(lSum) · Removed in \(remoteLabel)"
+                choices = allowDeletion ? [.device, .delete] : [.device]
+            case (nil, let r?):
+                let rSum = SyncSourceCombiner.itemSummary(fileName: file.name, content: r)
+                subtitle = "Removed on iPhone · \(remoteLabel): \(rSum)"
+                choices = allowDeletion ? [.cloud, .delete] : [.cloud]
+            case (nil, nil):
+                subtitle = "Removed on both sides"
+                choices = allowDeletion ? [.delete] : [.device]
+            }
+
+            let hasAnyContent = (file.localContent != nil || file.remoteContent != nil)
+            units.append(SyncConflictUnit(
+                id: "file:\(file.name)",
+                kind: .singleFile(file),
+                title: title,
+                categoryLabel: category,
+                countsSubtitle: subtitle,
+                availableChoices: choices,
+                canEditItems: hasAnyContent
+            ))
+        }
+
+        // Put rule configurations first, followed by other files in stable order.
+        let confUnits = units.filter {
+            switch $0.kind {
+            case .confPair: return true
+            case .singleFile(let f): return SyncSourceKind.classify(f.name) == .conf
+            }
+        }
+        let otherUnits = units.filter {
+            switch $0.kind {
+            case .confPair: return false
+            case .singleFile(let f): return SyncSourceKind.classify(f.name) != .conf
+            }
+        }
+        return confUnits + otherUnits
+    }
+}
+
+public extension SyncConflictResolutionPlan {
+    func currentUnitChoice(for unit: SyncConflictUnit) -> SyncUnitChoice? {
+        switch unit.kind {
+        case .confPair(let dFile, let cFile):
+            if case .custom = files[cFile.name] { return .combine }
+            if case .custom = files[dFile.name] { return .combine }
+            if files[dFile.name] == .useDevice && (files[cFile.name] == .delete || files[cFile.name] == .useDevice || files[cFile.name] == .useCloud) {
+                if selectedMainConf == nil || selectedMainConf == dFile.name { return .device }
+            }
+            if files[cFile.name] == .useCloud && (files[dFile.name] == .delete || files[dFile.name] == .useCloud || files[dFile.name] == .useDevice) {
+                if selectedMainConf == nil || selectedMainConf == cFile.name { return .cloud }
+            }
+            return nil
+
+        case .singleFile(let file):
+            switch files[file.name] {
+            case nil: return nil
+            case .useDevice: return .device
+            case .useCloud: return .cloud
+            case .custom: return .combine
+            case .delete: return .delete
+            }
+        }
+    }
+
+    func resolvedUnitCount(for units: [SyncConflictUnit]) -> Int {
+        units.filter { currentUnitChoice(for: $0) != nil }.count
+    }
+
+    mutating func applyUnitChoice(
+        _ choice: SyncUnitChoice,
+        for unit: SyncConflictUnit,
+        in snapshot: SyncConflictSnapshot,
+        allowDeletion: Bool
+    ) {
+        switch unit.kind {
+        case .confPair(let dFile, let cFile):
+            switch choice {
+            case .device:
+                files[dFile.name] = .useDevice
+                files[cFile.name] = allowDeletion ? .delete : .useCloud
+                if snapshot.mainConfConflict != nil {
+                    selectedMainConf = dFile.name
+                }
+            case .cloud:
+                files[cFile.name] = .useCloud
+                files[dFile.name] = allowDeletion ? .delete : .useDevice
+                if snapshot.mainConfConflict != nil {
+                    selectedMainConf = cFile.name
+                }
+            case .combine:
+                let merged = SyncConfDocument.combine(
+                    device: dFile.localContent ?? "",
+                    cloud: cFile.remoteContent ?? ""
+                ).render()
+                files[cFile.name] = .custom(merged)
+                files[dFile.name] = allowDeletion ? .delete : .useDevice
+                if snapshot.mainConfConflict != nil {
+                    selectedMainConf = cFile.name
+                }
+            case .delete:
+                if allowDeletion {
+                    files[dFile.name] = .delete
+                    files[cFile.name] = .delete
+                    if snapshot.mainConfConflict != nil {
+                        selectedMainConf = ""
+                    }
+                }
+            }
+
+        case .singleFile(let file):
+            switch choice {
+            case .device:
+                files[file.name] = file.localContent != nil ? .useDevice : (allowDeletion ? .delete : .useCloud)
+            case .cloud:
+                files[file.name] = file.remoteContent != nil ? .useCloud : (allowDeletion ? .delete : .useDevice)
+            case .combine:
+                if let l = file.localContent, let r = file.remoteContent {
+                    if let combined = try? SyncSourceCombiner.combineText(fileName: file.name, device: l, cloud: r) {
+                        files[file.name] = .custom(combined)
+                    } else {
+                        let fallback = SyncConflictDiff.analyze(device: l, cloud: r).assemble(choices: [:], defaultChoice: .bothDeviceFirst)
+                        files[file.name] = .custom(fallback)
+                    }
+                } else {
+                    files[file.name] = file.localContent != nil ? .useDevice : .useCloud
+                }
+            case .delete:
+                files[file.name] = allowDeletion ? .delete : (file.localContent != nil ? .useDevice : .useCloud)
+            }
+
+            if SyncSourceKind.classify(file.name) == .conf, snapshot.mainConfConflict != nil {
+                reconcileSelectedMainConf(in: snapshot, preferredEditedConf: file.name, preferredSide: choice)
+            }
+        }
+    }
+
+    mutating func reconcileSelectedMainConf(
+        in snapshot: SyncConflictSnapshot,
+        preferredEditedConf: String? = nil,
+        preferredSide: SyncUnitChoice? = nil
+    ) {
+        guard let main = snapshot.mainConfConflict else { return }
+
+        func survives(_ name: String) -> Bool {
+            guard !name.isEmpty else { return false }
+            guard let entry = snapshot.files.first(where: { $0.name == name }) else {
+                return true
+            }
+            switch files[name] {
+            case .useDevice: return entry.localContent != nil
+            case .useCloud: return entry.remoteContent != nil
+            case .custom: return true
+            case .delete: return false
+            case nil: return true
+            }
+        }
+
+        if let preferredEditedConf,
+           (preferredEditedConf == main.localMainConf || preferredEditedConf == main.remoteMainConf),
+           survives(preferredEditedConf),
+           preferredSide != .delete {
+            selectedMainConf = preferredEditedConf
+            return
+        }
+        if let current = selectedMainConf, !current.isEmpty, survives(current) {
+            return
+        }
+        if !main.remoteMainConf.isEmpty && survives(main.remoteMainConf) {
+            selectedMainConf = main.remoteMainConf
+        } else if !main.localMainConf.isEmpty && survives(main.localMainConf) {
+            selectedMainConf = main.localMainConf
+        } else {
+            selectedMainConf = ""
         }
     }
 }

@@ -13,8 +13,12 @@ struct SyncConflictResolverView: View {
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
-    @State private var plan = SyncConflictResolutionPlan()
-    @State private var combinedConfTargetName: String = ""
+
+    // Precomputed once per snapshot so `body` performs zero file parsing or diffing.
+    @State private var units: [SyncConflictUnit]
+    @State private var plan: SyncConflictResolutionPlan
+    @State private var manuallyEditedUnits = Set<String>()
+    @State private var navPath: [String] = []
     @State private var validationError: String?
     @State private var didSubmit = false
 
@@ -36,12 +40,28 @@ struct SyncConflictResolverView: View {
         self.validateFile = validateFile
         self.validatePlan = validatePlan
         self.onApply = onApply
-        let defaultTarget = snapshot.primaryCombinableConfPair?.cloudName ?? snapshot.confFiles.first?.name ?? ""
-        _combinedConfTargetName = State(initialValue: defaultTarget)
+
+        let initialUnits = snapshot.conflictUnits(allowDeletion: allowDeletion)
+        var initialPlan = SyncConflictResolutionPlan()
+        for unit in initialUnits where unit.availableChoices.count == 1 {
+            if let only = unit.availableChoices.first {
+                initialPlan.applyUnitChoice(only, for: unit, in: snapshot, allowDeletion: allowDeletion)
+            }
+        }
+        _units = State(initialValue: initialUnits)
+        _plan = State(initialValue: initialPlan)
+    }
+
+    private var isReadyToApply: Bool {
+        !isSyncing && plan.isComplete(for: snapshot)
+    }
+
+    private var resolvedCount: Int {
+        plan.resolvedUnitCount(for: units)
     }
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $navPath) {
             List {
                 if let errorText = validationError ?? (didSubmit ? statusMessage : nil), !errorText.isEmpty {
                     Section {
@@ -57,47 +77,65 @@ struct SyncConflictResolverView: View {
                     }
                 }
 
-                quickActionsSection
-
-                if !snapshot.confFiles.isEmpty {
-                    confResolutionSection
+                if units.count > 1 {
+                    batchBarSection
                 }
 
-                ForEach(snapshot.nonConfFiles) { file in
-                    nonConfFileSection(file)
+                Section {
+                    ForEach(units) { unit in
+                        unitRow(unit)
+                    }
+                } header: {
+                    Text("Conflicting files (\(resolvedCount)/\(units.count))")
+                        .monospacedDigit()
                 }
             }
             .listStyle(.insetGrouped)
             .navigationTitle("Conflicts")
             .navigationBarTitleDisplayMode(.inline)
+            .navigationDestination(for: String.self) { unitID in
+                if let unit = units.first(where: { $0.id == unitID }) {
+                    lazyDestinationEditor(for: unit)
+                }
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }
                         .disabled(isSyncing)
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    if isSyncing {
-                        ProgressView()
-                    } else {
-                        Button("Apply") {
-                            submitResolution()
+                    Button {
+                        submitResolution()
+                    } label: {
+                        if isSyncing {
+                            ProgressView()
+                        } else {
+                            Text("Apply")
+                                .fontWeight(.semibold)
                         }
-                        .fontWeight(.semibold)
-                        .disabled(!plan.isComplete(for: snapshot))
-                        .accessibilityIdentifier("ConflictApplyAndSync")
                     }
+                    .disabled(!isReadyToApply)
+                    .accessibilityIdentifier("ConflictApplyAndSync")
                 }
             }
             .onChange(of: snapshot) { updated in
+                let newUnits = updated.conflictUnits(allowDeletion: allowDeletion)
                 let validNames = Set(updated.files.map(\.name))
-                plan.files = plan.files.filter { validNames.contains($0.key) }
+                var nextPlan = plan
+                nextPlan.files = nextPlan.files.filter { validNames.contains($0.key) }
                 if updated.mainConfConflict == nil {
-                    plan.selectedMainConf = nil
+                    nextPlan.selectedMainConf = nil
+                } else {
+                    nextPlan.reconcileSelectedMainConf(in: updated)
                 }
-                if let pair = updated.primaryCombinableConfPair,
-                   combinedConfTargetName != pair.deviceName && combinedConfTargetName != pair.cloudName {
-                    combinedConfTargetName = pair.cloudName
+                for unit in newUnits where unit.availableChoices.count == 1 {
+                    if nextPlan.currentUnitChoice(for: unit) == nil, let only = unit.availableChoices.first {
+                        nextPlan.applyUnitChoice(only, for: unit, in: updated, allowDeletion: allowDeletion)
+                    }
                 }
+                units = newUnits
+                plan = nextPlan
+                manuallyEditedUnits.removeAll()
                 if didSubmit {
                     validationError = "The files changed since your last review. Review the updated copies before syncing."
                     didSubmit = false
@@ -117,551 +155,286 @@ struct SyncConflictResolverView: View {
         }
     }
 
-    // MARK: - Quick Actions
+    // MARK: - Compact 1-Row Batch Bar
 
-    private var quickActionsSection: some View {
-        Section {
-            Button {
-                do {
-                    validationError = nil
-                    try plan.combineAll(in: snapshot, allowDeletion: allowDeletion)
-                    if let pair = snapshot.primaryCombinableConfPair {
-                        combinedConfTargetName = pair.cloudName
-                    }
-                } catch {
-                    validationError = error.localizedDescription
-                }
-            } label: {
-                HStack {
-                    Label("Combine all conflicting files", systemImage: "arrow.triangle.merge")
-                    Spacer()
-                    if isAllCombined {
-                        Image(systemName: "checkmark")
-                            .font(.footnote.weight(.semibold))
-                            .foregroundStyle(SakamotoPalette.controlAccent)
-                    }
-                }
-            }
-            .disabled(isSyncing)
-            .accessibilityIdentifier("ConflictCombineAll")
-
-            Button {
-                validationError = nil
-                plan.useAllDevice(for: snapshot)
-                if !allowDeletion {
-                    for file in snapshot.files where file.localContent == nil && file.remoteContent != nil {
-                        plan.files[file.name] = .useCloud
-                    }
-                }
-            } label: {
-                HStack {
-                    Label("Use all iPhone copies", systemImage: "iphone")
-                    Spacer()
-                    if allDecisionsMatch(.useDevice) {
-                        Image(systemName: "checkmark")
-                            .font(.footnote.weight(.semibold))
-                            .foregroundStyle(SakamotoPalette.controlAccent)
-                    }
-                }
-            }
-            .disabled(isSyncing)
-            .accessibilityIdentifier("ConflictUseAllDevice")
-
-            Button {
-                validationError = nil
-                plan.useAllCloud(for: snapshot)
-                if !allowDeletion {
-                    for file in snapshot.files where file.remoteContent == nil && file.localContent != nil {
-                        plan.files[file.name] = .useDevice
-                    }
-                }
-            } label: {
-                HStack {
-                    Label("Use all \(snapshot.remoteLabel) copies", systemImage: "icloud")
-                    Spacer()
-                    if allDecisionsMatch(.useCloud) {
-                        Image(systemName: "checkmark")
-                            .font(.footnote.weight(.semibold))
-                            .foregroundStyle(SakamotoPalette.controlAccent)
-                    }
-                }
-            }
-            .disabled(isSyncing)
-            .accessibilityIdentifier("ConflictUseAllCloud")
-        } header: {
-            Text("Quick actions (\(resolvedCount)/\(snapshot.files.count))")
-                .monospacedDigit()
-        } footer: {
-            Text("Pick Combine or a specific source file below, then tap Edit items to toggle or fine-tune individual entries before syncing.")
-        }
-    }
-
-    // MARK: - Rule Configuration (.conf) Section
-
-    @ViewBuilder
-    private var confResolutionSection: some View {
-        let candidates = snapshot.confCandidates
-        let pair = snapshot.primaryCombinableConfPair
-
-        Section {
-            ForEach(candidates) { candidate in
-                let sourceTitle = candidate.source == .device ? "This iPhone" : snapshot.remoteLabel
-                let isSelected = isConfCandidateSelected(candidate)
-                Button {
-                    validationError = nil
-                    plan.useSpecificConf(
-                        name: candidate.name,
-                        source: candidate.source,
-                        in: snapshot,
-                        allowDeletion: allowDeletion
-                    )
-                } label: {
-                    HStack(spacing: 12) {
-                        Image(systemName: candidate.source == .device ? "iphone" : "icloud")
-                            .foregroundStyle(isSelected ? SakamotoPalette.controlAccent : .secondary)
-                            .frame(width: 22)
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("Use \(URL(fileURLWithPath: candidate.name).lastPathComponent)")
-                                .font(.body)
-                                .foregroundStyle(.primary)
-                            Text("From \(sourceTitle) · \(candidate.ruleCount) rules")
-                                .font(.caption)
-                                .monospacedDigit()
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        if isSelected {
-                            Image(systemName: "checkmark")
-                                .font(.footnote.weight(.semibold))
-                                .foregroundStyle(SakamotoPalette.controlAccent)
-                        }
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .disabled(isSyncing)
-                .accessibilityIdentifier("ConflictUseConf_\(candidate.source.rawValue)_\(candidate.name)")
-            }
-
-            if let pair {
-                let combinedDoc = SyncConfDocument.combine(device: pair.deviceContent, cloud: pair.cloudContent)
-                let isCombined = isPrimaryConfCombined(pair: pair)
-                Button {
-                    validationError = nil
-                    let target = effectiveConfTarget(for: pair)
-                    combinedConfTargetName = target
-                    plan.combinePrimaryConf(targetName: target, in: snapshot, allowDeletion: allowDeletion)
-                } label: {
-                    HStack(spacing: 12) {
-                        Image(systemName: "arrow.triangle.merge")
-                            .foregroundStyle(isCombined ? SakamotoPalette.controlAccent : .secondary)
-                            .frame(width: 22)
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("Combine rules (iPhone + \(snapshot.remoteLabel))")
-                                .font(.body)
-                                .foregroundStyle(.primary)
-                            Text("\(combinedDoc.rules.count) merged rules · \(combinedDoc.differenceCount) differences")
-                                .font(.caption)
-                                .monospacedDigit()
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        if isCombined {
-                            Image(systemName: "checkmark")
-                                .font(.footnote.weight(.semibold))
-                                .foregroundStyle(SakamotoPalette.controlAccent)
-                        }
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .disabled(isSyncing)
-                .accessibilityIdentifier("ConflictCombineConf")
-
-                if isCombined && pair.deviceName != pair.cloudName {
-                    Picker("Save combined file as", selection: Binding(
-                        get: { effectiveConfTarget(for: pair) },
-                        set: { newTarget in
-                            let existingCustom = currentConfEditedText(for: pair)
-                            combinedConfTargetName = newTarget
-                            plan.combinePrimaryConf(
-                                targetName: newTarget,
-                                customCombinedText: existingCustom,
-                                in: snapshot,
-                                allowDeletion: allowDeletion
-                            )
-                        }
-                    )) {
-                        Text(URL(fileURLWithPath: pair.cloudName).lastPathComponent).tag(pair.cloudName)
-                        Text(URL(fileURLWithPath: pair.deviceName).lastPathComponent).tag(pair.deviceName)
-                    }
-                    .font(.subheadline)
-                }
-
-                NavigationLink {
-                    let target = effectiveConfTarget(for: pair)
-                    let seedDoc = seedConfDocumentForEditor(pair: pair, target: target)
-                    ConfStructuredEditorView(
-                        fileName: target,
-                        initialDocument: seedDoc,
-                        remoteLabel: snapshot.remoteLabel,
-                        deviceSource: pair.deviceContent,
-                        cloudSource: pair.cloudContent,
-                        validateContent: { content in validateFile(target, content) },
-                        onSave: { editedText in
-                            validationError = nil
-                            combinedConfTargetName = target
-                            plan.combinePrimaryConf(
-                                targetName: target,
-                                customCombinedText: editedText,
-                                in: snapshot,
-                                allowDeletion: allowDeletion
-                            )
-                        }
-                    )
-                } label: {
-                    HStack {
-                        Label("Edit rules & settings…", systemImage: "slider.horizontal.3")
-                        Spacer()
-                        if isConfManuallyCustomized(pair: pair) {
-                            statusBadge("Edited")
-                        }
-                    }
-                }
-                .disabled(isSyncing)
-                .accessibilityIdentifier("ConflictEditConfRules")
-            }
-        } header: {
-            Text("Rule configuration (.conf)")
-        } footer: {
-            if snapshot.mainConfConflict != nil {
-                Text("iPhone and \(snapshot.remoteLabel) selected different .conf files. Pick a specific file to use as-is, or Combine both rule sets into one.")
-            } else {
-                Text("Combine merges [General], [Rule] and host sections without duplicating rules, keeping FINAL at the end.")
-            }
-        }
-    }
-
-    private func effectiveConfTarget(for pair: (deviceName: String, deviceContent: String, cloudName: String, cloudContent: String)) -> String {
-        if combinedConfTargetName == pair.deviceName || combinedConfTargetName == pair.cloudName {
-            return combinedConfTargetName
-        }
-        return pair.cloudName
-    }
-
-    private func isConfCandidateSelected(_ candidate: SyncConfCandidate) -> Bool {
-        if let main = snapshot.mainConfConflict, plan.selectedMainConf != candidate.name {
-            _ = main
-            return false
-        }
-        switch (candidate.source, plan.files[candidate.name]) {
-        case (.device, .useDevice?): return true
-        case (.cloud, .useCloud?): return true
-        default: return false
-        }
-    }
-
-    private func isPrimaryConfCombined(pair: (deviceName: String, deviceContent: String, cloudName: String, cloudContent: String)) -> Bool {
-        let target = effectiveConfTarget(for: pair)
-        if case .custom = plan.files[target] { return true }
-        return false
-    }
-
-    private func currentConfEditedText(for pair: (deviceName: String, deviceContent: String, cloudName: String, cloudContent: String)) -> String? {
-        for name in [pair.cloudName, pair.deviceName] {
-            if case .custom(let text)? = plan.files[name] { return text }
+    private var batchChoice: SyncUnitChoice? {
+        guard !units.isEmpty else { return nil }
+        let choices = units.map { plan.currentUnitChoice(for: $0) }
+        guard let first = choices.first, let unwrapped = first else { return nil }
+        if choices.allSatisfy({ $0 == unwrapped }) {
+            return unwrapped
         }
         return nil
     }
 
-    private func isConfManuallyCustomized(pair: (deviceName: String, deviceContent: String, cloudName: String, cloudContent: String)) -> Bool {
-        guard let custom = currentConfEditedText(for: pair) else { return false }
-        let autoCombined = SyncConfDocument.combine(device: pair.deviceContent, cloud: pair.cloudContent).render()
-        return custom != autoCombined
-    }
-
-    private func seedConfDocumentForEditor(
-        pair: (deviceName: String, deviceContent: String, cloudName: String, cloudContent: String),
-        target: String
-    ) -> SyncConfDocument {
-        if case .custom(let text)? = plan.files[target] {
-            // If matches auto-combined, preserve rich device/cloud provenance badges.
-            let autoCombined = SyncConfDocument.combine(device: pair.deviceContent, cloud: pair.cloudContent)
-            if text == autoCombined.render() {
-                return autoCombined
+    private var batchBarSection: some View {
+        Section {
+            HStack(spacing: 10) {
+                Text("All files")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 4)
+                ConflictChoiceBar(
+                    unitID: "all",
+                    unitTitle: "All files",
+                    choices: [.device, .cloud, .combine],
+                    selected: batchChoice,
+                    remoteLabel: snapshot.remoteLabel,
+                    isEdited: false,
+                    isDisabled: isSyncing
+                ) { picked in
+                    applyBatch(picked)
+                }
+                .frame(maxWidth: 248)
             }
-            return SyncConfDocument.parse(single: text, origin: .device)
+            .padding(.vertical, 2)
         }
-        if plan.files[pair.deviceName] == .useDevice, (snapshot.mainConfConflict == nil || plan.selectedMainConf == pair.deviceName) {
-            return SyncConfDocument.parse(single: pair.deviceContent, origin: .device)
-        }
-        if plan.files[pair.cloudName] == .useCloud, (snapshot.mainConfConflict == nil || plan.selectedMainConf == pair.cloudName) {
-            return SyncConfDocument.parse(single: pair.cloudContent, origin: .cloud)
-        }
-        return SyncConfDocument.combine(device: pair.deviceContent, cloud: pair.cloudContent)
     }
 
-    // MARK: - Non-Conf File Sections (nodes.txt, policy.json, subscriptions.json, groups.json)
-
-    private enum InlineFileChoice: Hashable {
-        case none
-        case device
-        case cloud
-        case combine
-        case delete
+    private func applyBatch(_ choice: SyncUnitChoice) {
+        validationError = nil
+        manuallyEditedUnits.removeAll()
+        var next = plan
+        switch choice {
+        case .device:
+            next.useAllDevice(for: snapshot)
+            if !allowDeletion {
+                for file in snapshot.files where file.localContent == nil && file.remoteContent != nil {
+                    next.files[file.name] = .useCloud
+                }
+            }
+        case .cloud:
+            next.useAllCloud(for: snapshot)
+            if !allowDeletion {
+                for file in snapshot.files where file.remoteContent == nil && file.localContent != nil {
+                    next.files[file.name] = .useDevice
+                }
+            }
+        case .combine:
+            for unit in units {
+                let targetChoice: SyncUnitChoice = unit.availableChoices.contains(.combine)
+                    ? .combine
+                    : (unit.availableChoices.first ?? .device)
+                next.applyUnitChoice(targetChoice, for: unit, in: snapshot, allowDeletion: allowDeletion)
+            }
+        case .delete:
+            break
+        }
+        plan = next
     }
+
+    // MARK: - Unified File Row (1 Visible Row == 1 Selectable Unit)
 
     @ViewBuilder
-    private func nonConfFileSection(_ file: SyncConflictFile) -> some View {
-        Section {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Text(fileSummaryLine(for: file))
+    private func unitRow(_ unit: SyncConflictUnit) -> some View {
+        let selected = plan.currentUnitChoice(for: unit)
+        let isEdited = manuallyEditedUnits.contains(unit.id) && selected == .combine
+
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(unit.title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                    Text(unit.countsSubtitle)
                         .font(.caption)
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
-                    Spacer()
-                    statusBadge(decisionLabel(for: file))
                 }
-
-                if file.localContent != nil && file.remoteContent != nil {
-                    Picker("Resolution for \(file.name)", selection: Binding(
-                        get: { inlineChoice(for: file) },
-                        set: { applyInlineChoice($0, to: file) }
-                    )) {
-                        Text("Use iPhone").tag(InlineFileChoice.device)
-                        Text("Use \(snapshot.remoteLabel)").tag(InlineFileChoice.cloud)
-                        Text("Combine").tag(InlineFileChoice.combine)
-                    }
-                    .pickerStyle(.segmented)
-                    .disabled(isSyncing)
-                } else {
-                    let survivingSide: InlineFileChoice = file.localContent != nil ? .device : .cloud
-                    let survivingLabel = file.localContent != nil ? "Use iPhone" : "Use \(snapshot.remoteLabel)"
-                    Picker("Resolution for \(file.name)", selection: Binding(
-                        get: { inlineChoice(for: file) },
-                        set: { applyInlineChoice($0, to: file) }
-                    )) {
-                        Text(survivingLabel).tag(survivingSide)
-                        if allowDeletion {
-                            Text("Delete").tag(InlineFileChoice.delete)
+                Spacer(minLength: 6)
+                if unit.canEditItems {
+                    Button {
+                        navPath.append(unit.id)
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text(isEdited ? "Edited" : "Edit")
+                            Image(systemName: "chevron.right")
+                                .font(.caption2.weight(.semibold))
                         }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(accentForeground)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(accentForeground.opacity(colorScheme == .dark ? 0.18 : 0.11), in: Capsule())
                     }
-                    .pickerStyle(.segmented)
+                    .buttonStyle(.plain)
                     .disabled(isSyncing)
+                    .accessibilityIdentifier("ConflictEditUnit_\(unit.id)")
                 }
             }
-            .padding(.vertical, 2)
 
-            NavigationLink {
-                structuredEditor(for: file)
-            } label: {
-                Label("Edit items…", systemImage: "checklist")
+            ConflictChoiceBar(
+                unitID: unit.id,
+                unitTitle: unit.title,
+                choices: unit.availableChoices,
+                selected: selected,
+                remoteLabel: snapshot.remoteLabel,
+                isEdited: isEdited,
+                isDisabled: isSyncing
+            ) { picked in
+                validationError = nil
+                manuallyEditedUnits.remove(unit.id)
+                var next = plan
+                next.applyUnitChoice(picked, for: unit, in: snapshot, allowDeletion: allowDeletion)
+                plan = next
             }
-            .disabled(isSyncing)
-            .accessibilityIdentifier("ConflictEditItems_\(file.name)")
-        } header: {
-            Text(friendlyHeader(for: file.name))
         }
+        .padding(.vertical, 4)
     }
 
-    private func friendlyHeader(for name: String) -> String {
-        switch SyncSourceKind.classify(name) {
-        case .nodes: return "Manual nodes (nodes.txt)"
-        case .policy: return "Custom overrides (policy.json)"
-        case .subscriptions: return "Subscriptions (subscriptions.json)"
-        case .groups: return "Group exclusions (groups.json)"
-        default: return name
-        }
-    }
-
-    private func fileSummaryLine(for file: SyncConflictFile) -> String {
-        switch (file.localContent, file.remoteContent) {
-        case (let l?, let r?):
-            let lSum = SyncSourceCombiner.itemSummary(fileName: file.name, content: l)
-            let rSum = SyncSourceCombiner.itemSummary(fileName: file.name, content: r)
-            return "iPhone: \(lSum) · \(snapshot.remoteLabel): \(rSum)"
-        case (let l?, nil):
-            return "iPhone: \(SyncSourceCombiner.itemSummary(fileName: file.name, content: l)) · Removed in \(snapshot.remoteLabel)"
-        case (nil, let r?):
-            return "Removed on iPhone · \(snapshot.remoteLabel): \(SyncSourceCombiner.itemSummary(fileName: file.name, content: r))"
-        case (nil, nil):
-            return "Removed on both sides"
-        }
-    }
-
-    private func inlineChoice(for file: SyncConflictFile) -> InlineFileChoice {
-        switch plan.files[file.name] {
-        case nil: return .none
-        case .useDevice: return .device
-        case .useCloud: return .cloud
-        case .custom: return .combine
-        case .delete: return .delete
-        }
-    }
-
-    private func applyInlineChoice(_ choice: InlineFileChoice, to file: SyncConflictFile) {
-        validationError = nil
-        switch choice {
-        case .none:
-            break
-        case .device:
-            plan.files[file.name] = .useDevice
-        case .cloud:
-            plan.files[file.name] = .useCloud
-        case .combine:
-            do {
-                try plan.combineSingleFile(file, allowDeletion: allowDeletion)
-            } catch {
-                validationError = error.localizedDescription
-            }
-        case .delete:
-            plan.files[file.name] = .delete
-        }
-    }
-
-    private func decisionLabel(for file: SyncConflictFile) -> String {
-        switch plan.files[file.name] {
-        case nil:
-            return "Choose"
-        case .useDevice:
-            return "iPhone"
-        case .useCloud:
-            return snapshot.remoteLabel
-        case .custom(let customText):
-            if let l = file.localContent, let r = file.remoteContent,
-               let auto = try? SyncSourceCombiner.combineText(fileName: file.name, device: l, cloud: r),
-               auto == customText {
-                return "Combined"
-            }
-            return "Edited"
-        case .delete:
-            return "Delete"
-        }
-    }
-
-    @ViewBuilder
-    private func statusBadge(_ label: String) -> some View {
-        let isPending = (label == "Choose")
-        let isDelete = (label == "Delete")
-        let accentFg = colorScheme == .dark
+    private var accentForeground: Color {
+        colorScheme == .dark
             ? Color(red: 0.62, green: 0.76, blue: 1.0)
             : Color(red: 0.20, green: 0.35, blue: 0.72)
-        let deleteFg = colorScheme == .dark
-            ? Color(red: 1.0, green: 0.56, blue: 0.55)
-            : Color(red: 0.75, green: 0.16, blue: 0.18)
-        let bg: Color = isPending
-            ? Color(uiColor: .tertiarySystemFill)
-            : (isDelete ? deleteFg.opacity(0.18) : accentFg.opacity(colorScheme == .dark ? 0.20 : 0.13))
-        let fg: Color = isPending
-            ? .secondary
-            : (isDelete ? deleteFg : accentFg)
-        Text(label)
-            .font(.caption.weight(.semibold))
-            .padding(.horizontal, 9)
-            .padding(.vertical, 4)
-            .background(bg, in: Capsule())
-            .foregroundStyle(fg)
     }
+
+    // MARK: - Lazy Structured Editors (Instantiated ONLY When User Taps Edit)
 
     @ViewBuilder
-    private func structuredEditor(for file: SyncConflictFile) -> some View {
-        let currentDecision = plan.files[file.name]
-        switch SyncSourceKind.classify(file.name) {
-        case .nodes:
-            NodesConflictEditorView(
-                file: file,
+    private func lazyDestinationEditor(for unit: SyncConflictUnit) -> some View {
+        switch unit.kind {
+        case .confPair(let dFile, let cFile):
+            let targetName = (plan.selectedMainConf == dFile.name) ? dFile.name : cFile.name
+            let seedDoc = seedConfPairDocument(dFile: dFile, cFile: cFile)
+            ConfStructuredEditorView(
+                fileName: targetName,
+                initialDocument: seedDoc,
                 remoteLabel: snapshot.remoteLabel,
-                initialDecision: currentDecision,
-                validate: { text in validateFile(file.name, text) },
-                onCommit: { decision in
+                deviceSource: dFile.localContent,
+                cloudSource: cFile.remoteContent,
+                validateContent: { content in validateFile(targetName, content) },
+                onSave: { editedText in
                     validationError = nil
-                    plan.files[file.name] = decision
+                    var next = plan
+                    next.files[targetName] = .custom(editedText)
+                    let otherName = (targetName == cFile.name) ? dFile.name : cFile.name
+                    next.files[otherName] = allowDeletion ? .delete : (dFile.localContent != nil ? .useDevice : .useCloud)
+                    if snapshot.mainConfConflict != nil {
+                        next.selectedMainConf = targetName
+                    }
+                    plan = next
+                    manuallyEditedUnits.insert(unit.id)
                 }
             )
-        case .policy:
-            PolicyConflictEditorView(
-                file: file,
-                remoteLabel: snapshot.remoteLabel,
-                initialDecision: currentDecision,
-                validate: { text in validateFile(file.name, text) },
-                onCommit: { decision in
-                    validationError = nil
-                    plan.files[file.name] = decision
+
+        case .singleFile(let file):
+            switch SyncSourceKind.classify(file.name) {
+            case .conf:
+                let seedDoc = seedSingleConfDocument(file: file)
+                ConfStructuredEditorView(
+                    fileName: file.name,
+                    initialDocument: seedDoc,
+                    remoteLabel: snapshot.remoteLabel,
+                    deviceSource: file.localContent,
+                    cloudSource: file.remoteContent,
+                    validateContent: { content in validateFile(file.name, content) },
+                    onSave: { editedText in
+                        commitEditedSingleFile(unitID: unit.id, file: file, decision: .custom(editedText))
+                    }
+                )
+            case .nodes:
+                NodesConflictEditorView(
+                    file: file,
+                    remoteLabel: snapshot.remoteLabel,
+                    initialDecision: plan.files[file.name],
+                    validate: { text in validateFile(file.name, text) },
+                    onCommit: { decision in
+                        commitEditedSingleFile(unitID: unit.id, file: file, decision: decision)
+                    }
+                )
+            case .policy:
+                PolicyConflictEditorView(
+                    file: file,
+                    remoteLabel: snapshot.remoteLabel,
+                    initialDecision: plan.files[file.name],
+                    validate: { text in validateFile(file.name, text) },
+                    onCommit: { decision in
+                        commitEditedSingleFile(unitID: unit.id, file: file, decision: decision)
+                    }
+                )
+            case .subscriptions:
+                SubscriptionsConflictEditorView(
+                    file: file,
+                    remoteLabel: snapshot.remoteLabel,
+                    initialDecision: plan.files[file.name],
+                    validate: { text in validateFile(file.name, text) },
+                    onCommit: { decision in
+                        commitEditedSingleFile(unitID: unit.id, file: file, decision: decision)
+                    }
+                )
+            case .groups:
+                GroupsConflictEditorView(
+                    file: file,
+                    remoteLabel: snapshot.remoteLabel,
+                    initialDecision: plan.files[file.name],
+                    validate: { text in validateFile(file.name, text) },
+                    onCommit: { decision in
+                        commitEditedSingleFile(unitID: unit.id, file: file, decision: decision)
+                    }
+                )
+            case .other:
+                let initialRaw: String = {
+                    switch plan.files[file.name] {
+                    case .custom(let t): return t
+                    case .useCloud: return file.remoteContent ?? file.localContent ?? ""
+                    default: return file.localContent ?? file.remoteContent ?? ""
+                    }
+                }()
+                RawSourceTextEditorSheet(
+                    title: file.name,
+                    initialText: SyncSourceCombiner.prettyTextForRawEditor(fileName: file.name, content: initialRaw),
+                    validate: { text in validateFile(file.name, text) }
+                ) { saved in
+                    commitEditedSingleFile(unitID: unit.id, file: file, decision: .custom(saved))
                 }
-            )
-        case .subscriptions:
-            SubscriptionsConflictEditorView(
-                file: file,
-                remoteLabel: snapshot.remoteLabel,
-                initialDecision: currentDecision,
-                validate: { text in validateFile(file.name, text) },
-                onCommit: { decision in
-                    validationError = nil
-                    plan.files[file.name] = decision
-                }
-            )
-        case .groups:
-            GroupsConflictEditorView(
-                file: file,
-                remoteLabel: snapshot.remoteLabel,
-                initialDecision: currentDecision,
-                validate: { text in validateFile(file.name, text) },
-                onCommit: { decision in
-                    validationError = nil
-                    plan.files[file.name] = decision
-                }
-            )
-        default:
-            let initialRaw: String = {
-                switch currentDecision {
-                case .custom(let t): return t
-                case .useCloud: return file.remoteContent ?? file.localContent ?? ""
-                default: return file.localContent ?? file.remoteContent ?? ""
-                }
-            }()
-            RawSourceTextEditorSheet(
-                title: file.name,
-                initialText: SyncSourceCombiner.prettyTextForRawEditor(fileName: file.name, content: initialRaw),
-                validate: { text in validateFile(file.name, text) }
-            ) { saved in
-                validationError = nil
-                plan.files[file.name] = .custom(saved)
             }
         }
     }
 
-    // MARK: - Helpers
-
-    private var resolvedCount: Int {
-        snapshot.files.filter { plan.files[$0.name] != nil }.count
-    }
-
-    private var isAllCombined: Bool {
-        guard plan.isComplete(for: snapshot) else { return false }
-        return snapshot.files.contains { file in
-            if case .custom = plan.files[file.name] { return true }
-            return false
+    private func commitEditedSingleFile(unitID: String, file: SyncConflictFile, decision: SyncFileDecision) {
+        validationError = nil
+        var next = plan
+        next.files[file.name] = decision
+        if SyncSourceKind.classify(file.name) == .conf, snapshot.mainConfConflict != nil {
+            next.reconcileSelectedMainConf(in: snapshot, preferredEditedConf: file.name, preferredSide: .combine)
         }
+        plan = next
+        manuallyEditedUnits.insert(unitID)
     }
 
-    private func allDecisionsMatch(_ target: SyncFileDecision) -> Bool {
-        guard !snapshot.files.isEmpty else { return false }
-        for file in snapshot.files {
-            guard let decision = plan.files[file.name] else { return false }
-            switch (target, decision) {
-            case (.useDevice, .useDevice): continue
-            case (.useDevice, .delete) where file.localContent == nil: continue
-            case (.useCloud, .useCloud): continue
-            case (.useCloud, .delete) where file.remoteContent == nil: continue
-            default: return false
+    private func seedConfPairDocument(dFile: SyncConflictFile, cFile: SyncConflictFile) -> SyncConfDocument {
+        if case .custom(let text)? = plan.files[cFile.name] {
+            return SyncConfDocument.parse(single: text, origin: .device)
+        }
+        if case .custom(let text)? = plan.files[dFile.name] {
+            return SyncConfDocument.parse(single: text, origin: .device)
+        }
+        if plan.files[dFile.name] == .useDevice && plan.selectedMainConf == dFile.name {
+            return SyncConfDocument.parse(single: dFile.localContent ?? "", origin: .device)
+        }
+        if plan.files[cFile.name] == .useCloud && plan.selectedMainConf == cFile.name {
+            return SyncConfDocument.parse(single: cFile.remoteContent ?? "", origin: .cloud)
+        }
+        return SyncConfDocument.combine(device: dFile.localContent ?? "", cloud: cFile.remoteContent ?? "")
+    }
+
+    private func seedSingleConfDocument(file: SyncConflictFile) -> SyncConfDocument {
+        switch plan.files[file.name] {
+        case .custom(let text):
+            return SyncConfDocument.parse(single: text, origin: .device)
+        case .useDevice:
+            return SyncConfDocument.parse(single: file.localContent ?? "", origin: .device)
+        case .useCloud:
+            return SyncConfDocument.parse(single: file.remoteContent ?? "", origin: .cloud)
+        case .delete, nil:
+            if let l = file.localContent, let r = file.remoteContent {
+                return SyncConfDocument.combine(device: l, cloud: r)
             }
+            if let l = file.localContent {
+                return SyncConfDocument.parse(single: l, origin: .device)
+            }
+            return SyncConfDocument.parse(single: file.remoteContent ?? "", origin: .cloud)
         }
-        if let main = snapshot.mainConfConflict {
-            let expected = target == .useDevice ? main.localMainConf : main.remoteMainConf
-            if plan.selectedMainConf != expected { return false }
-        }
-        return true
     }
 
     private func submitResolution() {
@@ -672,6 +445,82 @@ struct SyncConflictResolverView: View {
         validationError = nil
         didSubmit = true
         onApply(plan)
+    }
+}
+
+// MARK: - Deterministic Native-Styled Choice Bar (Immune to UISegmentedControl Untagged Selection)
+
+private struct ConflictChoiceBar: View {
+    let unitID: String
+    let unitTitle: String
+    let choices: [SyncUnitChoice]
+    let selected: SyncUnitChoice?
+    let remoteLabel: String
+    let isEdited: Bool
+    let isDisabled: Bool
+    let onSelect: (SyncUnitChoice) -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        HStack(spacing: 4) {
+            ForEach(choices, id: \.self) { choice in
+                let isActive = (selected == choice)
+                let text = label(for: choice, isActive: isActive)
+                Button {
+                    onSelect(choice)
+                } label: {
+                    Text(text)
+                        .font(.caption.weight(isActive ? .semibold : .medium))
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 7)
+                        .background(segmentBackground(choice: choice, isActive: isActive), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        .foregroundStyle(segmentForeground(choice: choice, isActive: isActive))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(isDisabled)
+                .accessibilityLabel("\(text), \(unitTitle)")
+                .accessibilityAddTraits(isActive ? .isSelected : [])
+                .accessibilityIdentifier("ConflictChoice_\(unitID)_\(choice.rawValue)")
+            }
+        }
+        .padding(3)
+        .background(Color(uiColor: .tertiarySystemFill), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+    }
+
+    private func label(for choice: SyncUnitChoice, isActive: Bool) -> String {
+        switch choice {
+        case .device: return "iPhone"
+        case .cloud: return remoteLabel
+        case .combine: return (isActive && isEdited) ? "Custom" : "Combine"
+        case .delete: return "Delete"
+        }
+    }
+
+    private func segmentBackground(choice: SyncUnitChoice, isActive: Bool) -> Color {
+        guard isActive else { return .clear }
+        if choice == .delete {
+            return colorScheme == .dark
+                ? Color(red: 0.45, green: 0.14, blue: 0.15)
+                : Color(red: 0.98, green: 0.89, blue: 0.89)
+        }
+        return colorScheme == .dark
+            ? Color(uiColor: .tertiarySystemBackground)
+            : Color(uiColor: .systemBackground)
+    }
+
+    private func segmentForeground(choice: SyncUnitChoice, isActive: Bool) -> Color {
+        if choice == .delete && isActive {
+            return colorScheme == .dark
+                ? Color(red: 1.0, green: 0.62, blue: 0.60)
+                : Color(red: 0.75, green: 0.16, blue: 0.18)
+        }
+        if isActive {
+            return .primary
+        }
+        return .secondary
     }
 }
 
@@ -739,14 +588,6 @@ struct NodesConflictEditorView: View {
                 Section { Text(errorMessage).font(.footnote).foregroundStyle(.red) }
             }
             Section {
-                Button {
-                    newShareLink = ""
-                    showAddSheet = true
-                } label: {
-                    Label("Add node share link…", systemImage: "plus.circle.fill")
-                }
-            }
-            Section {
                 if filteredItems.isEmpty {
                     Text("No nodes.").font(.footnote).foregroundStyle(.secondary)
                 }
@@ -787,7 +628,15 @@ struct NodesConflictEditorView: View {
         .navigationTitle("Manual Nodes")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .primaryAction) {
+            ToolbarItemGroup(placement: .primaryAction) {
+                Button {
+                    newShareLink = ""
+                    showAddSheet = true
+                } label: {
+                    Image(systemName: "plus")
+                }
+                .accessibilityLabel("Add node share link")
+
                 Menu {
                     if let l = file.localContent, let r = file.remoteContent {
                         Button("Combine iPhone + \(remoteLabel)") { doc = SyncNodesDocument.combine(device: l, cloud: r) }
@@ -799,7 +648,7 @@ struct NodesConflictEditorView: View {
                         Button("Load \(remoteLabel) copy") { doc = SyncNodesDocument.parse(single: r, origin: .cloud) }
                     }
                     Divider()
-                    Button("Advanced Raw Text…") { showRawEditor = true }
+                    Button("Raw Text…") { showRawEditor = true }
                 } label: {
                     Image(systemName: "ellipsis.circle")
                 }
@@ -914,15 +763,6 @@ struct PolicyConflictEditorView: View {
                 Section { Text(errorMessage).font(.footnote).foregroundStyle(.red) }
             }
             Section {
-                Button {
-                    newMatch = ""
-                    newAction = "proxy"
-                    showAddSheet = true
-                } label: {
-                    Label("Add custom override…", systemImage: "plus.circle.fill")
-                }
-            }
-            Section {
                 if filteredItems.isEmpty {
                     Text("No custom override rules.").font(.footnote).foregroundStyle(.secondary)
                 }
@@ -982,7 +822,16 @@ struct PolicyConflictEditorView: View {
         .navigationTitle("Custom Overrides")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .primaryAction) {
+            ToolbarItemGroup(placement: .primaryAction) {
+                Button {
+                    newMatch = ""
+                    newAction = "proxy"
+                    showAddSheet = true
+                } label: {
+                    Image(systemName: "plus")
+                }
+                .accessibilityLabel("Add custom override")
+
                 Menu {
                     if let l = file.localContent, let r = file.remoteContent {
                         Button("Combine iPhone + \(remoteLabel)") {
@@ -1000,7 +849,7 @@ struct PolicyConflictEditorView: View {
                         }
                     }
                     Divider()
-                    Button("Advanced Raw JSON…") { showRawEditor = true }
+                    Button("Raw JSON…") { showRawEditor = true }
                 } label: {
                     Image(systemName: "ellipsis.circle")
                 }
@@ -1121,16 +970,6 @@ private struct SubscriptionsConflictEditorView: View {
                 Section { Text(errorMessage).font(.footnote).foregroundStyle(.red) }
             }
             Section {
-                Button {
-                    newName = ""
-                    newURL = ""
-                    newFormat = "auto"
-                    showAddSheet = true
-                } label: {
-                    Label("Add subscription…", systemImage: "plus.circle.fill")
-                }
-            }
-            Section {
                 if doc.items.isEmpty {
                     Text("No subscriptions.").font(.footnote).foregroundStyle(.secondary)
                 }
@@ -1172,7 +1011,17 @@ private struct SubscriptionsConflictEditorView: View {
         .navigationTitle("Subscriptions")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .primaryAction) {
+            ToolbarItemGroup(placement: .primaryAction) {
+                Button {
+                    newName = ""
+                    newURL = ""
+                    newFormat = "auto"
+                    showAddSheet = true
+                } label: {
+                    Image(systemName: "plus")
+                }
+                .accessibilityLabel("Add subscription")
+
                 Menu {
                     if let l = file.localContent, let r = file.remoteContent {
                         Button("Combine iPhone + \(remoteLabel)") {
@@ -1180,7 +1029,7 @@ private struct SubscriptionsConflictEditorView: View {
                         }
                     }
                     Divider()
-                    Button("Advanced Raw JSON…") { showRawEditor = true }
+                    Button("Raw JSON…") { showRawEditor = true }
                 } label: {
                     Image(systemName: "ellipsis.circle")
                 }

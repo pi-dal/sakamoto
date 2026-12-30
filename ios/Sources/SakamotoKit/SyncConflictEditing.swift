@@ -62,9 +62,23 @@ public struct SyncConflictResolutionPlan: Equatable, Sendable {
         for file in snapshot.files {
             guard files[file.name] != nil else { return false }
         }
-        if snapshot.mainConfConflict != nil {
-            guard let main = selectedMainConf, !main.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                return false
+        if let mainConflict = snapshot.mainConfConflict {
+            guard let main = selectedMainConf else { return false }
+            let trimmed = main.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                let oneSideEmpty = mainConflict.localMainConf.isEmpty || mainConflict.remoteMainConf.isEmpty
+                let anyConfSurvives = snapshot.files.contains { file in
+                    guard file.name.lowercased().hasSuffix(".conf") else { return false }
+                    switch files[file.name] {
+                    case .useDevice: return file.localContent != nil
+                    case .useCloud: return file.remoteContent != nil
+                    case .custom: return true
+                    case .delete, nil: return false
+                    }
+                }
+                if !oneSideEmpty && anyConfSurvives {
+                    return false
+                }
             }
         }
         return true
@@ -103,8 +117,19 @@ public struct SyncConflictResolutionPlan: Equatable, Sendable {
                 encodedFiles[file.name] = S3FileResolution(action: .delete)
             }
         }
-        let mainConf = snapshot.mainConfConflict != nil ? selectedMainConf : nil
-        return S3ResolutionPayload(files: encodedFiles, mainConf: mainConf)
+        var fallbackChoice: S3ConflictChoice?
+        var mainConf: String?
+        if let mainConflict = snapshot.mainConfConflict {
+            let trimmed = (selectedMainConf ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                mainConf = trimmed
+            } else if mainConflict.localMainConf.isEmpty {
+                fallbackChoice = .useDevice
+            } else if mainConflict.remoteMainConf.isEmpty {
+                fallbackChoice = .useCloud
+            }
+        }
+        return S3ResolutionPayload(choice: fallbackChoice, files: encodedFiles, mainConf: mainConf)
     }
 }
 

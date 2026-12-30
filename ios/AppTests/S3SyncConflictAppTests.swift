@@ -1052,4 +1052,79 @@ final class S3SyncConflictAppTests: XCTestCase {
         XCTAssertThrowsError(try store.updateConfSource(name: "local-rules.conf", content: "[Rule]\nFINAL,PROXY\nDOMAIN,after-final.example,DIRECT\n"))
         XCTAssertEqual(store.sourceBundle.files["local-rules.conf"], saved)
     }
+
+    func testS3ValidateAndResolveIndividualThreeItemSelectionsIncludingRemovedLocalMainConf() async throws {
+        try AppServiceSetup.apply()
+        let suite = "sakamoto-s3-three-items-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let store = ConfigStore(persistence: defaults, keyStore: StubS3KeyStore())
+        defer { cleanupProfiles(of: store) }
+        let vault = StubS3KeyStore()
+        let bucket = InMemoryS3Bucket()
+        let s3 = S3SyncModel(store: store, defaults: defaults, vault: vault, makeRequest: bucket.makeRequest)
+        try configureS3(s3, vault: vault)
+
+        let baseConf = "[General]\ndns-server = 192.0.2.53\n[Rule]\nDOMAIN,base.example,DIRECT\nFINAL,DIRECT\n"
+        try store.commitNodesSources(NodesSourcesBook(nodes: [nodeA]))
+        try store.commitPolicy(PolicyBook(rules: [StagedPolicyRule(match: "domain:base-p.example", action: "direct")]))
+        try store.commitImportedConfFiles(
+            main: "conf/old.conf",
+            files: ["conf/old.conf": baseConf],
+            source: ImportedSource(displaySource: "old.conf", content: baseConf)
+        )
+        s3.syncNow()
+        try await waitForSync(s3)
+
+        // Locally edit conf/old.conf, nodes.txt, and policy.json while keeping local mainConf == conf/old.conf.
+        let editedOldConf = "[General]\ndns-server = 192.0.2.53\n[Rule]\nDOMAIN,iphone-old.example,PROXY\nFINAL,DIRECT\n"
+        try store.commitImportedConfFiles(
+            main: "conf/old.conf",
+            files: ["conf/old.conf": editedOldConf],
+            source: ImportedSource(displaySource: "old.conf", content: editedOldConf)
+        )
+        let localExtraNode = StagedNode(
+            rawLink: "trojan://fixture-c@192.0.2.99:443?sni=relay-c.example#Node-C",
+            tag: "Node-C",
+            type: "trojan",
+            server: "192.0.2.99"
+        )
+        try store.commitNodesSources(NodesSourcesBook(nodes: [nodeA, localExtraNode]))
+        try store.commitPolicy(PolicyBook(rules: [StagedPolicyRule(match: "domain:iphone-p.example", action: "direct")]))
+
+        // Remotely delete conf/old.conf, switch remote mainConf to conf/new.conf (so base.mainConf == local.mainConf -> mainConfConflict == nil!), and diverge nodes.txt + policy.json.
+        var remote = try XCTUnwrap(bucket.remoteBundle)
+        remote.files.removeValue(forKey: "conf/old.conf")
+        remote.files["conf/new.conf"] = "[General]\ndns-server = 1.1.1.1\n[Rule]\nDOMAIN,mac-new.example,PROXY\nFINAL,PROXY\n"
+        remote.mainConf = "conf/new.conf"
+        remote.files["nodes.txt"] = nodeB.rawLink + "\n"
+        remote.files["policy.json"] = #"[{"action":"proxy","match":"domain:mac-p.example"}]"#
+        bucket.seed(bundle: remote, etag: "\"three-items-v2\"")
+
+        s3.syncNow()
+        try await waitForSync(s3)
+
+        let snap = try XCTUnwrap(s3.conflictSnapshot)
+        XCTAssertNil(snap.mainConfConflict)
+        let units = snap.conflictUnits(allowDeletion: true)
+        XCTAssertEqual(units.count, 3)
+
+        // Select each of the 3 visible units individually: delete conf/old.conf (accepting S3 removal), use iPhone on nodes.txt, combine policy.json.
+        var plan = SyncConflictResolutionPlan()
+        plan.applyUnitChoice(.delete, for: units[0], in: snap, allowDeletion: true)
+        plan.applyUnitChoice(.device, for: units[1], in: snap, allowDeletion: true)
+        plan.applyUnitChoice(.combine, for: units[2], in: snap, allowDeletion: true)
+
+        XCTAssertTrue(plan.isComplete(for: snap))
+        XCTAssertNil(s3.validateResolutionPlan(plan), "Deleting old local mainConf when remote switched to a new non-conflicting mainConf must not block Apply")
+
+        s3.resolveConflict(plan)
+        try await waitForSync(s3)
+        XCTAssertNil(s3.conflictSnapshot)
+        XCTAssertEqual(store.sourceBundle.mainConf, "conf/new.conf")
+        XCTAssertNil(store.sourceBundle.files["conf/old.conf"])
+        XCTAssertEqual(store.policy.rules.map(\.match), ["domain:iphone-p.example", "domain:mac-p.example"])
+    }
 }

@@ -134,33 +134,48 @@ struct ConfStructuredEditorView: View {
                 .pickerStyle(.segmented)
                 .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
 
-                Button {
-                    showAddRule = true
-                } label: {
-                    Label("Add routing rule…", systemImage: "plus.circle.fill")
-                }
-                .accessibilityIdentifier("ConfAddRuleButton")
-            }
-
-            Section {
-                Toggle("Include FINAL fallback rule", isOn: $doc.finalRule.isPresent)
-                if doc.finalRule.isPresent {
-                    Picker("Unmatched traffic", selection: $doc.finalRule.selectedTarget) {
-                        ForEach(finalTargets, id: \.self) { target in
-                            Text(target).tag(target)
+                HStack {
+                    Text("Unmatched (FINAL)")
+                        .font(.subheadline)
+                    Spacer()
+                    if doc.finalRule.isPresent {
+                        Menu {
+                            ForEach(finalTargets, id: \.self) { target in
+                                Button {
+                                    doc.finalRule.selectedTarget = target
+                                } label: {
+                                    HStack {
+                                        Text(target)
+                                        if doc.finalRule.selectedTarget.caseInsensitiveCompare(target) == .orderedSame {
+                                            Image(systemName: "checkmark")
+                                        }
+                                    }
+                                }
+                            }
+                            Divider()
+                            Button("Remove FINAL rule", role: .destructive) {
+                                doc.finalRule.isPresent = false
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                if doc.finalRule.hasValueConflict {
+                                    originCapsule("Conflict", origin: .conflict)
+                                }
+                                Text(doc.finalRule.selectedTarget)
+                                    .font(.caption.weight(.semibold))
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 5)
+                                    .background(targetColor(doc.finalRule.selectedTarget).opacity(0.15), in: Capsule())
+                                    .foregroundStyle(targetColor(doc.finalRule.selectedTarget))
+                            }
                         }
-                    }
-                    .pickerStyle(.segmented)
-                    if doc.finalRule.hasValueConflict,
-                       let d = doc.finalRule.deviceTarget,
-                       let c = doc.finalRule.cloudTarget {
-                        Text("iPhone: \(d) · \(remoteLabel ?? "Cloud"): \(c) — always placed at the end of [Rule].")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                    } else {
+                        Button("Add FINAL") {
+                            doc.finalRule.isPresent = true
+                        }
+                        .font(.caption.weight(.semibold))
                     }
                 }
-            } header: {
-                Text("Fallback route (FINAL)")
             }
 
             if !filteredSettings.isEmpty || !doc.includes.isEmpty {
@@ -262,13 +277,16 @@ struct ConfStructuredEditorView: View {
         .navigationTitle(URL(fileURLWithPath: fileName).lastPathComponent)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .primaryAction) {
+            ToolbarItemGroup(placement: .primaryAction) {
+                Button {
+                    showAddRule = true
+                } label: {
+                    Image(systemName: "plus")
+                }
+                .accessibilityLabel("Add routing rule")
+                .accessibilityIdentifier("ConfAddRuleButton")
+
                 Menu {
-                    Button {
-                        showAddRule = true
-                    } label: {
-                        Label("Add routing rule…", systemImage: "plus")
-                    }
                     Button {
                         showAddSetting = true
                     } label: {
@@ -293,7 +311,7 @@ struct ConfStructuredEditorView: View {
                     Button {
                         showRawEditor = true
                     } label: {
-                        Label("Advanced Raw Text…", systemImage: "doc.plaintext")
+                        Label("Raw Text…", systemImage: "doc.plaintext")
                     }
                 } label: {
                     Image(systemName: "ellipsis.circle")

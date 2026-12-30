@@ -199,4 +199,101 @@ final class SyncSourceCombinerTests: XCTestCase {
         let policies = try JSONDecoder().decode([SyncPolicy].self, from: Data(mergedPolicy.utf8))
         XCTAssertEqual(policies.count, 2)
     }
+
+    func testConflictUnitsCompletePlanWhenEachVisibleItemIsSelectedIndividually() throws {
+        // Case A: mainConfConflict where iPhone has no .conf ("") while S3 has conf/macOS.conf, plus nodes.txt & policy.json (3 units).
+        let emptyLocalMainSnapshot = SyncConflictSnapshot(
+            remoteLabel: "S3",
+            files: [
+                SyncConflictFile(name: "conf/macOS.conf", localContent: nil, remoteContent: "[Rule]\nDOMAIN,mac.example,PROXY\nFINAL,PROXY\n"),
+                SyncConflictFile(name: "nodes.txt", localContent: "trojan://a@192.0.2.1:443#A\n", remoteContent: "trojan://b@192.0.2.2:443#B\n"),
+                SyncConflictFile(name: "policy.json", localContent: #"[{"match":"*.a.example","action":"direct"}]"#, remoteContent: #"[{"match":"*.b.example","action":"proxy"}]"#),
+            ],
+            mainConfConflict: SyncMainConfConflict(localMainConf: "", remoteMainConf: "conf/macOS.conf")
+        )
+        let unitsA = emptyLocalMainSnapshot.conflictUnits(allowDeletion: true)
+        XCTAssertEqual(unitsA.count, 3)
+
+        var planA = SyncConflictResolutionPlan()
+        // User selects iPhone/Delete on unit 0 (keeping no .conf!), Cloud on unit 1, Combine on unit 2.
+        planA.applyUnitChoice(.delete, for: unitsA[0], in: emptyLocalMainSnapshot, allowDeletion: true)
+        planA.applyUnitChoice(.cloud, for: unitsA[1], in: emptyLocalMainSnapshot, allowDeletion: true)
+        planA.applyUnitChoice(.combine, for: unitsA[2], in: emptyLocalMainSnapshot, allowDeletion: true)
+        XCTAssertTrue(planA.isComplete(for: emptyLocalMainSnapshot), "Plan must be complete when all 3 units are selected even if surviving main_conf is empty")
+
+        // Case B: Differently-named .conf pair + nodes.txt + subscriptions.json (4 raw files collapsed into 3 visible units).
+        let pairedSnapshot = SyncConflictSnapshot(
+            remoteLabel: "S3",
+            files: [
+                SyncConflictFile(name: "conf/imported.conf", localContent: "[Rule]\nDOMAIN,iphone.example,PROXY\nFINAL,DIRECT\n", remoteContent: nil),
+                SyncConflictFile(name: "conf/macOS.conf", localContent: nil, remoteContent: "[Rule]\nDOMAIN,mac.example,PROXY\nFINAL,PROXY\n"),
+                SyncConflictFile(name: "nodes.txt", localContent: "trojan://a@192.0.2.1:443#A\n", remoteContent: "trojan://b@192.0.2.2:443#B\n"),
+                SyncConflictFile(name: "subscriptions.json", localContent: #"[{"name":"A","url":"https://a.example/sub","format":"auto"}]"#, remoteContent: #"[{"name":"B","url":"https://b.example/sub","format":"auto"}]"#),
+            ],
+            mainConfConflict: SyncMainConfConflict(localMainConf: "conf/imported.conf", remoteMainConf: "conf/macOS.conf")
+        )
+        let unitsB = pairedSnapshot.conflictUnits(allowDeletion: true)
+        XCTAssertEqual(unitsB.count, 3, "Differently-named root .conf pair + 2 files must present exactly 3 selectable units")
+
+        var planB = SyncConflictResolutionPlan()
+        planB.applyUnitChoice(.device, for: unitsB[0], in: pairedSnapshot, allowDeletion: true)
+        planB.applyUnitChoice(.cloud, for: unitsB[1], in: pairedSnapshot, allowDeletion: true)
+        planB.applyUnitChoice(.combine, for: unitsB[2], in: pairedSnapshot, allowDeletion: true)
+        XCTAssertEqual(planB.resolvedUnitCount(for: unitsB), 3)
+        XCTAssertTrue(planB.isComplete(for: pairedSnapshot))
+        XCTAssertEqual(planB.s3Payload(for: pairedSnapshot).mainConf, "conf/imported.conf")
+
+        // Case C: Two separate .conf files that BOTH exist on both sides alongside mainConfConflict (3 units total) resolved individually.
+        let dualBothSidesSnapshot = SyncConflictSnapshot(
+            remoteLabel: "S3",
+            files: [
+                SyncConflictFile(name: "conf/a.conf", localContent: "[Rule]\nDOMAIN,a1.example,PROXY\n", remoteContent: "[Rule]\nDOMAIN,a2.example,PROXY\n"),
+                SyncConflictFile(name: "conf/b.conf", localContent: "[Rule]\nDOMAIN,b1.example,DIRECT\n", remoteContent: "[Rule]\nDOMAIN,b2.example,DIRECT\n"),
+                SyncConflictFile(name: "nodes.txt", localContent: "trojan://a@192.0.2.1:443#A\n", remoteContent: "trojan://b@192.0.2.2:443#B\n"),
+            ],
+            mainConfConflict: SyncMainConfConflict(localMainConf: "conf/a.conf", remoteMainConf: "conf/b.conf")
+        )
+        let unitsC = dualBothSidesSnapshot.conflictUnits(allowDeletion: true)
+        XCTAssertEqual(unitsC.count, 3)
+        var planC = SyncConflictResolutionPlan()
+        planC.applyUnitChoice(.device, for: unitsC[0], in: dualBothSidesSnapshot, allowDeletion: true)
+        planC.applyUnitChoice(.cloud, for: unitsC[1], in: dualBothSidesSnapshot, allowDeletion: true)
+        planC.applyUnitChoice(.combine, for: unitsC[2], in: dualBothSidesSnapshot, allowDeletion: true)
+        XCTAssertTrue(planC.isComplete(for: dualBothSidesSnapshot))
+        XCTAssertEqual(planC.s3Payload(for: dualBothSidesSnapshot).mainConf, "conf/b.conf")
+    }
+
+    func testFastOverviewSummaryAndLargeConfParseCompleteQuickly() {
+        let bulkA = (0..<6000).map { "DOMAIN-SUFFIX,fast-\($0).example.com,PROXY // inline note \($0)" }.joined(separator: "\n")
+        let bulkB = (0..<6000).map { "DOMAIN-SUFFIX,fast-\($0).example.com,PROXY // inline note \($0)" }.joined(separator: "\n")
+        let confA = "[General]\ndns-server = 192.0.2.53\n[Rule]\nRULE-SET,https://rules.example/list.txt,PROXY // keep https url\n\(bulkA)\nFINAL,DIRECT\n"
+        let confB = "[General]\ndns-server = 1.1.1.1\n[Rule]\nRULE-SET,https://rules.example/list.txt,PROXY // keep https url\nDOMAIN,extra.example,DIRECT\n\(bulkB)\nFINAL,PROXY\n"
+        let nodesA = (0..<100).map { "vless://00000000-0000-4000-8000-000000000001@n\($0).relay.example:443#N\($0)" }.joined(separator: "\n") + "\n"
+        let nodesB = nodesA + "trojan://pw@extra.relay.example:443#Extra\n"
+
+        let snapshot = SyncConflictSnapshot(
+            remoteLabel: "S3",
+            files: [
+                SyncConflictFile(name: "conf/imported.conf", localContent: confA, remoteContent: confB),
+                SyncConflictFile(name: "nodes.txt", localContent: nodesA, remoteContent: nodesB),
+                SyncConflictFile(name: "policy.json", localContent: #"[{"match":"*.a.example","action":"direct"}]"#, remoteContent: #"[{"match":"*.b.example","action":"proxy"},{"match":"*.c.example","action":"reject"}]"#),
+            ]
+        )
+
+        let t0 = CFAbsoluteTimeGetCurrent()
+        let units = snapshot.conflictUnits(allowDeletion: true)
+        let overviewElapsedMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+        XCTAssertLessThan(overviewElapsedMs, 25.0, "Overview unit metadata must use lightweight O(N) scanning without full document parsing")
+        XCTAssertEqual(units.count, 3)
+        XCTAssertTrue(units[0].countsSubtitle.contains("6001") && units[0].countsSubtitle.contains("6002"), units[0].countsSubtitle)
+        XCTAssertTrue(units[1].countsSubtitle.contains("100") && units[1].countsSubtitle.contains("101"), units[1].countsSubtitle)
+
+        let t1 = CFAbsoluteTimeGetCurrent()
+        let combined = SyncConfDocument.combine(device: confA, cloud: confB)
+        let combineElapsedMs = (CFAbsoluteTimeGetCurrent() - t1) * 1000.0
+        XCTAssertLessThan(combineElapsedMs, 120.0, "UTF-8 inline comment scanner must avoid per-line Character array heap allocations")
+        XCTAssertEqual(combined.rules.count, 6002)
+        XCTAssertEqual(combined.rules.first?.matchValue, "https://rules.example/list.txt")
+        XCTAssertEqual(combined.rules.first?.renderLine(), "RULE-SET,https://rules.example/list.txt,PROXY // keep https url")
+    }
 }
