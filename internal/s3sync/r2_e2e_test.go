@@ -147,10 +147,11 @@ func TestR2PortableSourcesEndToEnd(t *testing.T) {
 	}
 	mac := func(step string) []string {
 		t.Helper()
-		messages, err := syncWithClient(ctx, path, client)
+		report, err := syncWithClient(ctx, path, client)
 		if err != nil {
 			t.Fatalf("%s: %v (server rejected: %v)", step, err, r2.rejected)
 		}
+		messages := report.Messages
 		evidence[step] = messages
 		return messages
 	}

@@ -40,7 +40,7 @@ s3:
   prefix: sakamoto
 ```
 
-Access/secret keys and session tokens live in private `s3-credentials.json` (0600), not in the sidecar or cloud source bundle. The watcher runs a sync pass every minute while enabled. It does not regenerate or restart a running tunnel after a download: use **Config → Regenerate** and reconnect when ready.
+Access/secret keys and session tokens live in private `s3-credentials.json` (0600), not in the sidecar or cloud source bundle. The watcher runs a sync pass every minute while enabled. By default it does not regenerate or restart a running tunnel after a download: use **Config → Regenerate** and reconnect when ready. Set desktop-only `s3_auto_apply: true` in `sakamoto.yaml` to apply downloaded source changes automatically. The watcher then invokes the supervisor's checked regenerate-and-reconnect path in the background only when a download changed local sources; uploads and up-to-date passes never reconnect. Validation and rollback remain owned by the supervisor, and a rolled-back or failed attempt is reported as an error. Manual TUI sync remains explicit.
 
 ## iOS and Android
 
