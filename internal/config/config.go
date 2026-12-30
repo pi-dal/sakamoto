@@ -82,10 +82,11 @@ type Config struct {
 		Directory   string   `yaml:"directory"`    // absolute iCloud Drive directory
 		Files       []string `yaml:"files"`        // additional relative source paths; generated files are forbidden
 	} `yaml:"icloud"`
-	TailscaleOptimize bool                `yaml:"tailscale_optimize"` // auto-detect Tailscale; default true
-	UTLSFingerprint   string              `yaml:"utls_fingerprint"`   // global fingerprint override; empty uses node links
-	PolicyRules       []PolicyRule        `yaml:"policy"`             // user overrides: host/domain → proxy/direct/reject
-	S3                sourcesync.Settings `yaml:"s3"`                 // credentials live in private s3-credentials.json
+	TailscaleOptimize bool                `yaml:"tailscale_optimize"`      // auto-detect Tailscale; default true
+	UTLSFingerprint   string              `yaml:"utls_fingerprint"`        // global fingerprint override; empty uses node links
+	PolicyRules       []PolicyRule        `yaml:"policy"`                  // user overrides: host/domain → proxy/direct/reject
+	S3                sourcesync.Settings `yaml:"s3"`                      // credentials live in private s3-credentials.json
+	S3AutoApply       bool                `yaml:"s3_auto_apply,omitempty"` // regenerate and reconnect after an S3 download
 
 	// URLTest parameters match Shadowrocket's interval/tolerance/timeout/URL.
 	URLTest struct {

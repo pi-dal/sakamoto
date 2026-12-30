@@ -201,50 +201,62 @@ func Export(cfg *config.Config) (sourcesync.Bundle, error) {
 	return b, b.Validate()
 }
 
+// DownloadedManualMessage instructs manual apply when background auto-apply is not queued.
+const DownloadedManualMessage = "Sources downloaded from S3; regenerate and reconnect to apply"
+
+// SyncReport describes what a completed sync changed. Downloaded is true when
+// the local source inputs changed and a regeneration is needed to apply them.
+// S3AutoApply carries the s3_auto_apply opt-in observed when adopting sources.
+type SyncReport struct {
+	Messages    []string
+	Downloaded  bool
+	S3AutoApply bool
+}
+
 // Sync saves a baseline only after every merged source is adopted. Conf files
 // are staged beneath sources/s3 so remote data never overwrites arbitrary paths.
-func Sync(ctx context.Context, cfgPath string) ([]string, error) {
+func Sync(ctx context.Context, cfgPath string) (SyncReport, error) {
 	return syncWithClient(ctx, cfgPath, nil)
 }
-func syncWithClient(ctx context.Context, cfgPath string, client *http.Client) ([]string, error) {
+func syncWithClient(ctx context.Context, cfgPath string, client *http.Client) (SyncReport, error) {
 	passMu.Lock()
 	defer passMu.Unlock()
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
-		return nil, err
+		return SyncReport{}, err
 	}
 	if !cfg.S3.Enabled {
-		return nil, nil
+		return SyncReport{}, nil
 	}
 	dir := filepath.Dir(cfgPath)
 	lockPath := filepath.Join(dir, "s3-sync.lock")
 	if err := safePath(lockPath); err != nil {
-		return nil, err
+		return SyncReport{}, err
 	}
 	lock, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
-		return nil, err
+		return SyncReport{}, err
 	}
 	defer func() { _ = lock.Close() }()
 	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		return nil, errors.New("another S3 sync is running")
+		return SyncReport{}, errors.New("another S3 sync is running")
 	}
 	defer func() { _ = syscall.Flock(int(lock.Fd()), syscall.LOCK_UN) }()
 	c, err := LoadCredentials(dir)
 	if err != nil {
-		return nil, err
+		return SyncReport{}, err
 	}
 	local, err := Export(cfg)
 	if err != nil {
-		return nil, err
+		return SyncReport{}, err
 	}
 	var base sourcesync.Baseline
 	if raw, err := os.ReadFile(filepath.Join(dir, StateFile)); err == nil {
 		if json.Unmarshal(raw, &base) != nil {
-			return nil, errors.New("invalid S3 sync baseline")
+			return SyncReport{}, errors.New("invalid S3 sync baseline")
 		}
 	} else if !os.IsNotExist(err) {
-		return nil, err
+		return SyncReport{}, err
 	}
 	if _, ok := base.Hashes["policy.json"]; ok && len(cfg.PolicyRules) == 0 {
 		local.Files["policy.json"] = "[]"
@@ -257,15 +269,15 @@ func syncWithClient(ctx context.Context, cfgPath string, client *http.Client) ([
 	}
 	result, err := sourcesync.Sync(ctx, cfg.S3, c, local, base, client)
 	if err != nil {
-		return nil, err
+		return SyncReport{}, err
 	}
 	latest, err := config.Load(cfgPath)
 	if err != nil {
-		return nil, err
+		return SyncReport{}, err
 	}
 	check, err := Export(latest)
 	if err != nil {
-		return nil, err
+		return SyncReport{}, err
 	}
 	if _, ok := base.Hashes["policy.json"]; ok && len(latest.PolicyRules) == 0 {
 		check.Files["policy.json"] = "[]"
@@ -277,7 +289,7 @@ func syncWithClient(ctx context.Context, cfgPath string, client *http.Client) ([
 		check.Files[sourcesync.GroupsFile] = "{}"
 	}
 	if local.MainConf != check.MainConf || !maps.Equal(local.Files, check.Files) || !reflect.DeepEqual(latest.S3, cfg.S3) {
-		return nil, errors.New("local sources changed during S3 sync; retry without overwriting")
+		return SyncReport{}, errors.New("local sources changed during S3 sync; retry without overwriting")
 	}
 	cfg = latest // Preserve unrelated settings edited during the network request.
 	writes := map[string][]byte{}
@@ -292,7 +304,7 @@ func syncWithClient(ctx context.Context, cfgPath string, client *http.Client) ([
 			cfg.NodesFile = target
 		}
 		if info, e := os.Lstat(target); e == nil && !info.Mode().IsRegular() {
-			return nil, errors.New("refusing unsafe nodes destination")
+			return SyncReport{}, errors.New("refusing unsafe nodes destination")
 		}
 		writes[target] = []byte(result.Bundle.Files["nodes.txt"])
 	}
@@ -315,7 +327,7 @@ func syncWithClient(ctx context.Context, cfgPath string, client *http.Client) ([
 	if downloads[sourcesync.GroupsFile] {
 		groups, e := sourcesync.DecodeGroups(result.Bundle.Files[sourcesync.GroupsFile])
 		if e != nil {
-			return nil, e
+			return SyncReport{}, e
 		}
 		cfg.AutomaticGroupExclusions = groups
 	}
@@ -336,24 +348,29 @@ func syncWithClient(ctx context.Context, cfgPath string, client *http.Client) ([
 	if len(result.Downloads) > 0 || confChanged {
 		raw, e := cfg.MarshalYAML()
 		if e != nil {
-			return nil, e
+			return SyncReport{}, e
 		}
 		writes[cfgPath] = raw
 	}
 	raw, _ := json.Marshal(result.Baseline)
 	writes[filepath.Join(dir, StateFile)] = raw
 	if err := adoptFiles(writes, filepath.Join(dir, StateFile)); err != nil {
-		return nil, err
+		return SyncReport{}, err
 	}
 	messages := []string{}
 	if result.Uploaded {
 		messages = append(messages, "Source bundle uploaded to S3")
 	}
-	if len(result.Downloads) > 0 || confChanged {
-		messages = append(messages, "Sources downloaded from S3; regenerate and reconnect to apply")
+	downloaded := len(result.Downloads) > 0 || confChanged
+	if downloaded {
+		messages = append(messages, DownloadedManualMessage)
 	}
 	if len(messages) == 0 {
 		messages = append(messages, "S3 sources are up to date")
 	}
-	return messages, nil
+	return SyncReport{
+		Messages:    messages,
+		Downloaded:  downloaded,
+		S3AutoApply: latest.S3AutoApply,
+	}, nil
 }

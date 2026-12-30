@@ -21,6 +21,43 @@ import (
 	"github.com/sagernet/sing-box/common/srs"
 )
 
+func TestRepairDefersWhileDisconnectIsPending(t *testing.T) {
+	s, _ := recoveryFixture(t)
+	if reply := s.start(); !connectedReply(reply) {
+		t.Fatal(reply)
+	}
+
+	// Hold the lifecycle lock so disconnect has registered the user's
+	// intent but cannot yet signal the child.
+	s.lifecycle.Lock()
+	stopped := make(chan struct{})
+	defer func() {
+		s.lifecycle.Unlock()
+		<-stopped
+	}()
+	go func() {
+		defer close(stopped)
+		s.stop()
+	}()
+	waitRecovery(t, func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.stopRequested && s.runningLocked()
+	})
+	done := make(chan RepairResult, 1)
+	go func() {
+		done <- s.repair(context.Background(), RepairOptions{Regenerate: true, Restart: true, OnlyIfRunning: true})
+	}()
+	select {
+	case result := <-done:
+		if result.Problem != "core_stopped" || result.Verified {
+			t.Fatalf("automatic repair competed with disconnect: %+v", result)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("automatic repair waited to replace a disconnecting core")
+	}
+}
+
 // Exercise real native validation, API processes and Unix repair requests.
 // The launcher removes TUN inbounds from its isolated process copy only.
 func TestRepairConfigurationFallbackAndRegeneration(t *testing.T) {
@@ -72,6 +109,11 @@ func TestRepairConfigurationFallbackAndRegeneration(t *testing.T) {
 	go func() { done <- s.RunContext(ctx) }()
 	defer func() { cancel(); <-done }()
 	waitRecovery(t, func() bool { _, err := os.Stat(filepath.Join(dir, SockName)); return err == nil })
+	automatic := RepairOptions{Regenerate: true, Restart: true, OnlyIfRunning: true}
+	deferred, err := RepairAt(ctx, path, automatic)
+	if err == nil || deferred.Problem != "core_stopped" || deferred.Verified || s.status() != "disconnected" {
+		t.Fatal("automatic regeneration must leave a stopped core alone", deferred, err, s.status())
+	}
 	first, err := RepairAt(ctx, path, RepairOptions{})
 	recoveryOK(t, err)
 	waitRecovery(t, func() bool { _, err := os.Stat(filepath.Join(dir, "recovery", "last-good.json")); return err == nil })
@@ -185,7 +227,7 @@ func TestRepairConfigurationFallbackAndRegeneration(t *testing.T) {
 	// Restoring the known working bundle also restores its old sidecar.
 	// Save the new policy again before requesting regeneration.
 	recoveryOK(t, cfg.Save(path))
-	regenerated, err := RepairAt(ctx, path, RepairOptions{Regenerate: true, Restart: true})
+	regenerated, err := RepairAt(ctx, path, automatic)
 	recoveryOK(t, err)
 	if !regenerated.Verified || regenerated.Action != "regenerated" || regenerated.PID == restored.PID {
 		t.Fatal("generation did not activate and verify", regenerated)
@@ -304,7 +346,7 @@ func TestRepairConfigurationFallbackAndRegeneration(t *testing.T) {
 	cfg.ConfPath = source.URL + "/rules.conf"
 	recoveryOK(t, cfg.Save(path))
 	result := make(chan RepairResult, 1)
-	go func() { r, _ := RepairAt(ctx, path, RepairOptions{Regenerate: true, Restart: true}); result <- r }()
+	go func() { r, _ := RepairAt(ctx, path, automatic); result <- r }()
 	select {
 	case <-entered:
 	case <-time.After(3 * time.Second):

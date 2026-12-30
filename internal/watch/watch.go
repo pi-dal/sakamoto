@@ -80,15 +80,15 @@ type Watcher struct {
 	cfgPath string
 	dialFn  func(ctx context.Context) (*sbclient.Client, error)
 
-	events           chan Event
-	healthy          map[string]int // Candidate tag to consecutive healthy checks for recovery.
-	lastSnap         *daemon.Groups
-	lastSwitch       map[string]time.Time // Selector tag to most recent SelectOutbound we issued.
-	recoveryCh       chan recoveryRequest
-	lastRecovery     time.Time
-	lastLearning     time.Time
-	learningCooldown map[string]time.Time
-	learningBusy     atomic.Bool
+	events              chan Event
+	healthy             map[string]int // Candidate tag to consecutive healthy checks for recovery.
+	lastSnap            *daemon.Groups
+	lastSwitch          map[string]time.Time // Selector tag to most recent SelectOutbound we issued.
+	recoveryCh          chan recoveryRequest
+	lastRecovery        time.Time
+	lastLearning        time.Time
+	learningCooldown    map[string]time.Time
+	learningBusy        atomic.Bool
 	learningWorkers     sync.WaitGroup
 	version             string
 	apiConnected        atomic.Bool
@@ -96,6 +96,8 @@ type Watcher struct {
 	heldFn              func(string) bool
 	loadConfigFn        func(string) (*config.Config, error)
 	maintenanceInterval time.Duration
+	s3ApplyCh           chan struct{}
+	repairFn            func(context.Context, string, svc.RepairOptions) (svc.RepairResult, error)
 }
 
 type configCache struct {
@@ -135,6 +137,8 @@ func New(cfg *config.Config, dialFn func(ctx context.Context) (*sbclient.Client,
 		healthy:    map[string]int{},
 		lastSwitch: map[string]time.Time{},
 		recoveryCh: make(chan recoveryRequest, 1),
+		s3ApplyCh:  make(chan struct{}, 1),
+		repairFn:   svc.RepairAt,
 	}
 }
 
@@ -151,6 +155,80 @@ func (w *Watcher) emit(level, format string, args ...any) {
 	}
 }
 
+// queueS3Apply coalesces download notifications while a repair is running.
+func (w *Watcher) queueS3Apply() {
+	select {
+	case w.s3ApplyCh <- struct{}{}:
+	default:
+	}
+}
+
+func (w *Watcher) handleS3Report(optedIn bool, report s3sync.SyncReport) {
+	queueApply := optedIn && report.S3AutoApply && report.Downloaded
+	for _, message := range report.Messages {
+		if queueApply && message == s3sync.DownloadedManualMessage {
+			message = "Sources downloaded from S3; automatic apply queued"
+		}
+		w.emit("info", "S3: %s", message)
+	}
+	if queueApply {
+		w.queueS3Apply()
+	}
+}
+
+func orUnknown(v string) string {
+	if v == "" {
+		return "unknown"
+	}
+	return v
+}
+
+// applyS3Loop uses the supervisor's checked regeneration path. It is a separate
+// worker so DNS/TUN reconciliation is not blocked during core verification, and
+// the supervisor retains ownership of validation and rollback.
+func (w *Watcher) applyS3Loop(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-w.s3ApplyCh:
+			if w.repairFn == nil {
+				continue
+			}
+			cfg, err := config.Load(w.cfgPath)
+			if err != nil {
+				w.emit("error", "S3 auto-apply skipped: cannot reload configuration: %v", err)
+				continue
+			}
+			if !cfg.S3.Enabled || !cfg.S3AutoApply {
+				w.emit("info", "S3 auto-apply skipped: sync or automatic apply was disabled")
+				continue
+			}
+			repairCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+			result, err := w.repairFn(repairCtx, w.cfgPath, svc.RepairOptions{
+				Regenerate:    true,
+				Restart:       true,
+				OnlyIfRunning: true,
+			})
+			cancel()
+			if result.Problem == "core_stopped" {
+				w.emit("info", "S3 sources staged while core is stopped; regenerate and connect to apply")
+				continue
+			}
+			if err != nil {
+				w.emit("error", "S3 auto-apply failed (state=%s stage=%s problem=%s): %v",
+					orUnknown(result.State), orUnknown(result.Stage), orUnknown(result.Problem), err)
+				continue
+			}
+			if result.Verified && result.Action == "regenerated" {
+				w.emit("info", "S3 sources applied: configuration regenerated and core verified")
+				continue
+			}
+			w.emit("error", "S3 auto-apply did not activate the new configuration (action=%s verified=%t): %s", result.Action, result.Verified, result.Detail)
+		}
+	}
+}
+
 // Run reconnects on stream failure and exits when ctx is canceled.
 func (w *Watcher) Run(ctx context.Context) error {
 	defer w.learningWorkers.Wait()
@@ -164,6 +242,7 @@ func (w *Watcher) Run(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+	go w.applyS3Loop(ctx)
 	if err := w.prepareLearning(); err != nil {
 		w.emit("error", "auto: verification setup failed: %v", err)
 	}
@@ -234,13 +313,11 @@ func (w *Watcher) proxyLoop(ctx context.Context) {
 		if err == nil {
 			if cfg.S3.Enabled && time.Since(lastS3Sync) >= time.Minute {
 				lastS3Sync = time.Now()
-				updates, e := s3sync.Sync(ctx, w.cfgPath)
-				if e != nil {
-					w.emit("error", "S3 sync failed: %v", e)
+				report, err := s3sync.Sync(ctx, w.cfgPath)
+				if err != nil {
+					w.emit("error", "S3 sync failed: %v", err)
 				} else {
-					for _, message := range updates {
-						w.emit("info", "S3: %s", message)
-					}
+					w.handleS3Report(cfg.S3AutoApply, report)
 				}
 			}
 			if cfg.ICloud.Enabled && time.Since(lastSync) >= time.Minute {
