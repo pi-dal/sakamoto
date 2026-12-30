@@ -34,6 +34,7 @@ final class ICloudSyncModel: ObservableObject {
     @Published private(set) var syncing = false
     @Published private(set) var notice: String?
     @Published private(set) var conflictSnapshot: SyncConflictSnapshot?
+    @Published var activeConflictSheet: SyncConflictSheetPresentation?
     /// Additional source paths as an editable single string (one per line).
     @Published var additionalPathsDraft: String = ""
     @Published private(set) var directoryLabel = "Choose iCloud Drive folder"
@@ -213,6 +214,7 @@ final class ICloudSyncModel: ObservableObject {
         }
         notice = nil
         conflictSnapshot = nil
+        activeConflictSheet = nil
         status = next.enabled ? .waitingFirstRun : .disabled
     }
 
@@ -329,6 +331,16 @@ final class ICloudSyncModel: ObservableObject {
         return nil
     }
 
+    func openConflictResolver() {
+        guard let snapshot = conflictSnapshot else { return }
+        if var existing = activeConflictSheet {
+            existing.snapshot = snapshot
+            activeConflictSheet = existing
+        } else {
+            activeConflictSheet = SyncConflictSheetPresentation(snapshot: snapshot)
+        }
+    }
+
     func resolveConflict(_ plan: SyncConflictResolutionPlan) {
         if let validationError = validateResolutionPlan(plan) {
             notice = validationError
@@ -407,13 +419,18 @@ final class ICloudSyncModel: ObservableObject {
             let effectiveSkipped = skipped.filter { name in !outcome.downloads.contains(where: { $0.name == name }) } + outcome.skipped
             status = outcome.status
             if outcome.status.isConflict {
-                conflictSnapshot = SyncConflictSnapshot(remoteLabel: "iCloud", files: outcome.conflictFiles)
+                let snap = SyncConflictSnapshot(remoteLabel: "iCloud", files: outcome.conflictFiles)
+                conflictSnapshot = snap
+                if activeConflictSheet != nil {
+                    activeConflictSheet?.snapshot = snap
+                }
             } else if !attemptedResolution || {
                 if case .synced = outcome.status { return true }
                 if case .upToDate = outcome.status { return true }
                 return false
             }() {
                 conflictSnapshot = nil
+                activeConflictSheet = nil
             }
             if attemptedResolution, outcome.status.isConflict {
                 notice = "The files changed since your last review. Choose which versions to keep again."

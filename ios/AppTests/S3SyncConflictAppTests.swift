@@ -1,6 +1,8 @@
 import Foundation
 import Libbox
 import SakamotoKit
+import SwiftUI
+import UIKit
 import XCTest
 @testable import Sakamoto
 
@@ -899,6 +901,8 @@ final class S3SyncConflictAppTests: XCTestCase {
         let snapshot = try XCTUnwrap(icloud.conflictSnapshot)
         XCTAssertEqual(snapshot.remoteLabel, "iCloud")
         XCTAssertEqual(snapshot.files.map(\.name), ["nodes.txt", "shared.conf"])
+        icloud.openConflictResolver()
+        XCTAssertEqual(icloud.activeConflictSheet?.snapshot, snapshot)
 
         // Inline validator rejects .conf lacking [General]/[Rule] and broken node share links.
         XCTAssertNotNil(icloud.validateEditedFile(name: "shared.conf", content: "DOMAIN,no-header.example,PROXY\n"))
@@ -914,6 +918,7 @@ final class S3SyncConflictAppTests: XCTestCase {
         icloud.resolveConflict(plan)
         for _ in 0..<200 where icloud.syncing { try await Task.sleep(nanoseconds: 10_000_000) }
         XCTAssertFalse(icloud.syncing)
+        XCTAssertNil(icloud.activeConflictSheet, "iCloud conflict sheet item must clear atomically on successful Apply")
 
         guard case .synced = icloud.status else {
             return XCTFail("Expected iCloud synced status, got \(icloud.status.summary)")
@@ -1126,5 +1131,141 @@ final class S3SyncConflictAppTests: XCTestCase {
         XCTAssertEqual(store.sourceBundle.mainConf, "conf/new.conf")
         XCTAssertNil(store.sourceBundle.files["conf/old.conf"])
         XCTAssertEqual(store.policy.rules.map(\.match), ["domain:iphone-p.example", "domain:mac-p.example"])
+    }
+
+    func testS3ConflictSheetDismissesAutomaticallyWithoutBlankWhiteViewAfterApplySucceeds() async throws {
+        try AppServiceSetup.apply()
+        let suite = "sakamoto-s3-sheet-dismiss-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let store = ConfigStore(persistence: defaults, keyStore: StubS3KeyStore())
+        defer { cleanupProfiles(of: store) }
+        let vault = StubS3KeyStore()
+        let bucket = InMemoryS3Bucket()
+        let s3 = S3SyncModel(store: store, defaults: defaults, vault: vault, makeRequest: bucket.makeRequest)
+        try configureS3(s3, vault: vault)
+
+        try store.commitImportedConfFiles(
+            main: "conf/imported.conf",
+            files: ["conf/imported.conf": "[General]\ndns-server = 192.0.2.53\n[Rule]\nDOMAIN,iphone.example,PROXY\nFINAL,DIRECT\n"],
+            source: ImportedSource(displaySource: "imported.conf", content: "[General]\n")
+        )
+
+        var remote = SourceBundle()
+        remote.mainConf = "conf/imported.conf"
+        remote.files = ["conf/imported.conf": "[General]\ndns-server = 1.1.1.1\n[Rule]\nDOMAIN,s3.example,DIRECT\nFINAL,PROXY\n"]
+        bucket.seed(bundle: remote, etag: "\"sheet-v1\"")
+
+        s3.syncNow()
+        try await waitForSync(s3)
+        let snap = try XCTUnwrap(s3.conflictSnapshot)
+
+        let windowScene: UIWindowScene? = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        let scene = try XCTUnwrap(windowScene)
+        let activeWindow = try XCTUnwrap(scene.windows.first)
+        let previousRoot = activeWindow.rootViewController
+        let host = UIHostingController(rootView: NavigationStack { S3SettingsView(model: s3) })
+        activeWindow.rootViewController = host
+        activeWindow.makeKeyAndVisible()
+        defer {
+            host.dismiss(animated: false)
+            activeWindow.rootViewController = previousRoot
+        }
+
+        host.view.layoutIfNeeded()
+        try await Task.sleep(nanoseconds: 200_000_000)
+
+        // Scroll Form to bottom so the Actions section cell ("Resolve conflicting files…") materializes, then trigger primary action.
+        let collectionView = try XCTUnwrap(Self.findSubview(ofType: UICollectionView.self, in: host.view))
+        let actionsSection = collectionView.numberOfSections - 1
+        XCTAssertGreaterThanOrEqual(actionsSection, 2)
+        let resolveIndexPath = IndexPath(item: 2, section: actionsSection)
+        collectionView.scrollToItem(at: resolveIndexPath, at: .centeredVertically, animated: false)
+        collectionView.layoutIfNeeded()
+        try await Task.sleep(nanoseconds: 150_000_000)
+
+        if !(Self.activateButtonInViewHierarchy(root: collectionView.cellForItem(at: resolveIndexPath) ?? host.view) { id, label in
+            id == "S3ResolveConflictsButton" || label.contains("Resolve conflicting files")
+        }) {
+            _ = collectionView.delegate?.collectionView?(collectionView, shouldSelectItemAt: resolveIndexPath)
+            collectionView.selectItem(at: resolveIndexPath, animated: false, scrollPosition: [])
+            collectionView.delegate?.collectionView?(collectionView, didSelectItemAt: resolveIndexPath)
+            collectionView.delegate?.collectionView?(collectionView, performPrimaryActionForItemAt: resolveIndexPath)
+        }
+
+        // Wait for UIKit sheet presentation to complete.
+        let presentDeadline = Date().addingTimeInterval(3.0)
+        while host.presentedViewController == nil && Date() < presentDeadline {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertNotNil(host.presentedViewController, "Conflict resolution sheet must be presented")
+        let initialSheetID = try XCTUnwrap(s3.activeConflictSheet?.id)
+
+        // If remote advances mid-review ("sheet-v2"), Apply refreshes the conflict snapshot in place without closing or blanking the sheet.
+        var remoteV2 = remote
+        remoteV2.files["conf/imported.conf"] = "[General]\ndns-server = 1.1.1.1\n[Rule]\nDOMAIN,s3-v2.example,DIRECT\nFINAL,PROXY\n"
+        bucket.seed(bundle: remoteV2, etag: "\"sheet-v2\"")
+
+        let units = snap.conflictUnits(allowDeletion: true)
+        var plan = SyncConflictResolutionPlan()
+        for unit in units {
+            plan.applyUnitChoice(.combine, for: unit, in: snap, allowDeletion: true)
+        }
+        s3.resolveConflict(plan)
+        try await waitForSync(s3)
+        XCTAssertEqual(s3.activeConflictSheet?.id, initialSheetID, "Mid-review conflict update must preserve sheet identity without tearing down")
+        XCTAssertNotNil(host.presentedViewController, "Sheet must stay open when refreshed conflict requires re-confirmation")
+
+        // Now resolve the refreshed conflict ("sheet-v2") -> sheet must auto-dismiss cleanly with zero blank white leftover.
+        let refreshedSnap = try XCTUnwrap(s3.conflictSnapshot)
+        var planV2 = SyncConflictResolutionPlan()
+        for unit in refreshedSnap.conflictUnits(allowDeletion: true) {
+            planV2.applyUnitChoice(.combine, for: unit, in: refreshedSnap, allowDeletion: true)
+        }
+        s3.resolveConflict(planV2)
+        try await waitForSync(s3)
+        XCTAssertNil(s3.conflictSnapshot)
+        XCTAssertNil(s3.activeConflictSheet)
+        XCTAssertFalse(s3.hasConflict)
+
+        // Wait up to 1.5s for the sheet dismissal transition to finish.
+        let dismissDeadline = Date().addingTimeInterval(1.5)
+        while host.presentedViewController != nil && Date() < dismissDeadline {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertNil(host.presentedViewController, "Conflict sheet must automatically dismiss instead of staying stuck as a blank white sheet after Apply succeeds")
+    }
+
+    private static func findSubview<T: UIView>(ofType type: T.Type, in root: UIView) -> T? {
+        if let match = root as? T { return match }
+        for child in root.subviews {
+            if let found = findSubview(ofType: type, in: child) { return found }
+        }
+        return nil
+    }
+
+    private static func activateButtonInViewHierarchy(root: NSObject, matching predicate: (String, String) -> Bool) -> Bool {
+        let id = (root as? UIAccessibilityIdentification)?.accessibilityIdentifier ?? ""
+        let label = root.accessibilityLabel ?? ""
+        if predicate(id, label) {
+            if root.accessibilityActivate() { return true }
+            if let control = root as? UIControl {
+                control.sendActions(for: .touchUpInside)
+                return true
+            }
+        }
+        if let view = root as? UIView {
+            for sub in view.subviews {
+                if activateButtonInViewHierarchy(root: sub, matching: predicate) { return true }
+            }
+        }
+        if let elements = root.accessibilityElements {
+            for case let elem as NSObject in elements {
+                if activateButtonInViewHierarchy(root: elem, matching: predicate) { return true }
+            }
+        }
+        return false
     }
 }

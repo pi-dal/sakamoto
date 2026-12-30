@@ -5,7 +5,6 @@ struct S3SettingsView: View {
     @ObservedObject var model: S3SyncModel
     @State private var confirmEnable = false
     @State private var showCredentials = false
-    @State private var resolveSyncConflict = false
     @State private var draft = S3SyncCredentials()
 
     var body: some View {
@@ -62,7 +61,7 @@ struct S3SettingsView: View {
                     Text("Conflict — not overwritten: " + model.conflictNames.joined(separator: ", "))
                         .font(.footnote)
                         .foregroundStyle(.primary)
-                    Button("Resolve conflicting files…") { resolveSyncConflict = true }
+                    Button("Resolve conflicting files…") { model.openConflictResolver() }
                         .disabled(model.syncing || !model.settings.enabled || model.conflictSnapshot == nil)
                         .accessibilityIdentifier("S3ResolveConflictsButton")
                 }
@@ -100,19 +99,17 @@ struct S3SettingsView: View {
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
         }
-        .sheet(isPresented: $resolveSyncConflict) {
-            if let snapshot = model.conflictSnapshot {
-                SyncConflictResolverView(
-                    snapshot: snapshot,
-                    allowDeletion: true,
-                    isSyncing: model.syncing,
-                    hasActiveConflict: model.hasConflict,
-                    statusMessage: model.notice,
-                    validateFile: { name, content in model.validateEditedFile(name: name, content: content) },
-                    validatePlan: { plan in model.validateResolutionPlan(plan) },
-                    onApply: { plan in model.resolveConflict(plan) }
-                )
-            }
+        .sheet(item: $model.activeConflictSheet) { presentation in
+            SyncConflictResolverView(
+                snapshot: presentation.snapshot,
+                allowDeletion: true,
+                isSyncing: model.syncing,
+                hasActiveConflict: model.hasConflict,
+                statusMessage: model.notice,
+                validateFile: { name, content in model.validateEditedFile(name: name, content: content) },
+                validatePlan: { plan in model.validateResolutionPlan(plan) },
+                onApply: { plan in model.resolveConflict(plan) }
+            )
         }
     }
 

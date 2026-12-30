@@ -141,6 +141,11 @@ struct SyncConflictResolverView: View {
                     didSubmit = false
                 }
             }
+            .onChange(of: hasActiveConflict) { active in
+                if !active, didSubmit {
+                    dismiss()
+                }
+            }
             .onChange(of: isSyncing) { syncingNow in
                 guard !syncingNow, didSubmit else { return }
                 if !hasActiveConflict {

@@ -60,6 +60,7 @@ final class S3SyncModel: ObservableObject {
     @Published private(set) var notice = "Not synced yet"
     @Published private(set) var conflictNames: [String] = []
     @Published private(set) var conflictSnapshot: SyncConflictSnapshot?
+    @Published var activeConflictSheet: SyncConflictSheetPresentation?
     var hasConflict: Bool { !conflictNames.isEmpty }
     var isActiveConfURLManaged: Bool { store.isRemoteConfSource }
     private let store: ConfigStore
@@ -119,6 +120,7 @@ final class S3SyncModel: ObservableObject {
                 reviewedConflict = nil
                 conflictNames = []
                 conflictSnapshot = nil
+                activeConflictSheet = nil
             }
             defaults.set(Data(raw.utf8), forKey: settingsKey)
             savedSettings = settings
@@ -292,6 +294,16 @@ final class S3SyncModel: ObservableObject {
         return nil
     }
 
+    func openConflictResolver() {
+        guard let snapshot = conflictSnapshot else { return }
+        if var existing = activeConflictSheet {
+            existing.snapshot = snapshot
+            activeConflictSheet = existing
+        } else {
+            activeConflictSheet = SyncConflictSheetPresentation(snapshot: snapshot)
+        }
+    }
+
     func resolveConflict(_ plan: SyncConflictResolutionPlan) {
         if let validationError = validateResolutionPlan(plan) {
             notice = "S3 sync: \(validationError)"
@@ -391,6 +403,7 @@ final class S3SyncModel: ObservableObject {
                     reviewedConflict = nil
                     conflictNames = []
                     conflictSnapshot = nil
+                    activeConflictSheet = nil
                     notice = "Synced \((response.downloads ?? []).count) source files" + (response.uploaded ? "; uploaded changes" : "")
                 } catch {
                     let names = Self.decodeConflictNames(request.conflictNamesJSON())
@@ -403,6 +416,9 @@ final class S3SyncModel: ObservableObject {
                         )
                         conflictNames = names
                         conflictSnapshot = snap
+                        if activeConflictSheet != nil {
+                            activeConflictSheet?.snapshot = snap
+                        }
                         reviewedConflict = ReviewedConflict(
                             profileID: profileID,
                             effectiveSettingsJSON: effectiveSettingsJSON,
@@ -421,6 +437,7 @@ final class S3SyncModel: ObservableObject {
                             reviewedConflict = nil
                             conflictNames = []
                             conflictSnapshot = nil
+                            activeConflictSheet = nil
                             notice = "The remote files changed during sync. Tap Sync now to load the latest state."
                         } else {
                             // Preserve the active conflict snapshot on transient or validation
@@ -431,6 +448,7 @@ final class S3SyncModel: ObservableObject {
                         reviewedConflict = nil
                         conflictNames = []
                         conflictSnapshot = nil
+                        activeConflictSheet = nil
                         notice = "S3 sync: \(error.localizedDescription)"
                     }
                 }

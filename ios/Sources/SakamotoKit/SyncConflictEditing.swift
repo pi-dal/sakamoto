@@ -42,6 +42,16 @@ public struct SyncConflictSnapshot: Equatable, Sendable {
     }
 }
 
+public struct SyncConflictSheetPresentation: Identifiable, Equatable, Sendable {
+    public let id: UUID
+    public var snapshot: SyncConflictSnapshot
+
+    public init(id: UUID = UUID(), snapshot: SyncConflictSnapshot) {
+        self.id = id
+        self.snapshot = snapshot
+    }
+}
+
 public enum SyncFileDecision: Equatable, Sendable {
     case useDevice
     case useCloud

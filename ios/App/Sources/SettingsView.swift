@@ -174,7 +174,6 @@ struct SettingsView: View {
     var sourcesOnly = false
 
     @State private var confirmSyncEnable = false
-    @State private var resolveSyncConflict = false
     @State private var showSyncDirectoryPicker = false
     @State private var confirmApply = false
     @State private var showModes = false
@@ -230,19 +229,17 @@ struct SettingsView: View {
                         } message: {
                             Text("Node links, subscription URLs and imported conf may contain credentials. They will be uploaded to iCloud Drive. Generated configs, keys and logs remain local.")
                         }
-                        .sheet(isPresented: $resolveSyncConflict) {
-                            if let snapshot = sync.conflictSnapshot {
-                                SyncConflictResolverView(
-                                    snapshot: snapshot,
-                                    allowDeletion: false,
-                                    isSyncing: sync.syncing,
-                                    hasActiveConflict: sync.status.isConflict,
-                                    statusMessage: sync.notice ?? sync.status.summary,
-                                    validateFile: { name, content in sync.validateEditedFile(name: name, content: content) },
-                                    validatePlan: { plan in sync.validateResolutionPlan(plan) },
-                                    onApply: { plan in sync.resolveConflict(plan) }
-                                )
-                            }
+                        .sheet(item: $sync.activeConflictSheet) { presentation in
+                            SyncConflictResolverView(
+                                snapshot: presentation.snapshot,
+                                allowDeletion: false,
+                                isSyncing: sync.syncing,
+                                hasActiveConflict: sync.status.isConflict,
+                                statusMessage: sync.notice ?? sync.status.summary,
+                                validateFile: { name, content in sync.validateEditedFile(name: name, content: content) },
+                                validatePlan: { plan in sync.validateResolutionPlan(plan) },
+                                onApply: { plan in sync.resolveConflict(plan) }
+                            )
                         }
                 }
                 NavigationLink("S3 Sync") { S3SettingsView(model: s3) }
@@ -431,7 +428,7 @@ struct SettingsView: View {
                     Text("Conflict — not overwritten: " + names.joined(separator: ", "))
                         .font(.footnote)
                         .foregroundStyle(.primary)
-                    Button("Resolve conflicting files…") { resolveSyncConflict = true }
+                    Button("Resolve conflicting files…") { sync.openConflictResolver() }
                         .disabled(sync.syncing || sync.conflictSnapshot == nil)
                         .accessibilityIdentifier("ICloudResolveConflictsButton")
                 }
