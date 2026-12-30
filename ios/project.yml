@@ -27,8 +27,8 @@ settings:
   base:
     DEVELOPMENT_TEAM: ""
     CODE_SIGN_STYLE: Automatic
-    CURRENT_PROJECT_VERSION: 51
-    MARKETING_VERSION: 0.1.41
+    CURRENT_PROJECT_VERSION: 52
+    MARKETING_VERSION: 0.1.42
     SWIFT_VERSION: "5.10"
   configs:
     Release:

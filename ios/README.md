@@ -35,6 +35,20 @@ activation.
 
 ## Core stability and repair
 
+iOS **0.1.42 (52)** fixes the blank white conflict sheet left on screen after a
+successful **Apply** in **Settings → S3 Sync** and **Settings → iCloud Sync**
+(`S3SettingsView`, `SettingsView`, `S3SyncModel`, `ICloudSyncModel`,
+`SyncConflictSheetPresentation`). Both sync views previously drove
+`.sheet(isPresented:)` with a separate boolean `@State` while conditionally
+unwrapping `if let snapshot = model.conflictSnapshot` inside the sheet body;
+clearing `conflictSnapshot = nil` on successful adoption replaced the presented
+view with `EmptyView()` before `SyncConflictResolverView` could call
+`dismiss()`. Both conflict sheets now bind `.sheet(item:)` directly to
+model-owned `activeConflictSheet` state—preserving sheet identity across
+mid-review conflict refreshes while atomically dismissing the sheet with intact
+content when conflict resolution completes. Recovery policy, VPN behavior and
+native sing-box versions are unchanged.
+
 iOS **0.1.41 (51)** fixes `sync conflict: remote bundle changed during sync`
 (`HTTP 412 Precondition Failed`) when applying conflict resolutions against
 Cloudflare R2 and other S3-compatible stores behind dynamic compression
