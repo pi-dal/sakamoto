@@ -417,9 +417,16 @@ final class S3SyncModel: ObservableObject {
                             notice = "S3 sync: \(error.localizedDescription)"
                         }
                     } else if attemptedResolution, reviewedConflict != nil {
-                        // Preserve the active conflict snapshot on transient or validation
-                        // errors so the user does not lose manual edits in the sheet.
-                        notice = "S3 sync: \(error.localizedDescription)"
+                        if error.localizedDescription.contains("remote bundle changed during sync") {
+                            reviewedConflict = nil
+                            conflictNames = []
+                            conflictSnapshot = nil
+                            notice = "The remote files changed during sync. Tap Sync now to load the latest state."
+                        } else {
+                            // Preserve the active conflict snapshot on transient or validation
+                            // errors so the user does not lose manual edits in the sheet.
+                            notice = "S3 sync: \(error.localizedDescription)"
+                        }
                     } else {
                         reviewedConflict = nil
                         conflictNames = []

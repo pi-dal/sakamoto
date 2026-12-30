@@ -2,6 +2,7 @@ package sourcesync
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -16,6 +17,34 @@ import (
 	"strings"
 	"time"
 )
+
+var s3DefaultTransport = func() http.RoundTripper {
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		cloned := base.Clone()
+		cloned.DisableCompression = true
+		return cloned
+	}
+	return &http.Transport{DisableCompression: true}
+}()
+
+type preconditionError struct {
+	statusCode int
+}
+
+func (e *preconditionError) Error() string {
+	return "sync conflict: remote bundle changed during sync; retry"
+}
+
+// normalizeETag strips RFC 9110 weak-validator prefixes (W/ or w/) added by
+// CDNs or S3-compatible proxies (such as Cloudflare R2 dynamic compression on
+// application/json), because PutObject If-Match requires strong comparison.
+func normalizeETag(etag string) string {
+	etag = strings.TrimSpace(etag)
+	if len(etag) >= 2 && (etag[:2] == "W/" || etag[:2] == "w/") {
+		etag = strings.TrimSpace(etag[2:])
+	}
+	return etag
+}
 
 // Settings never serializes credentials into the synced bundle.
 type Settings struct {
@@ -167,9 +196,12 @@ func request(ctx context.Context, client *http.Client, method string, u *url.URL
 	if err != nil {
 		return nil, "", false, errors.New("cannot prepare S3 request")
 	}
-	if method == "PUT" {
+	if method == "GET" {
+		req.Header.Set("Accept-Encoding", "identity")
+	} else if method == "PUT" {
 		req.Header.Set("Content-Type", "application/json")
-		if etag == "" {
+		etag = normalizeETag(etag)
+		if etag == "" || etag == AbsentETag {
 			req.Header.Set("If-None-Match", "*")
 		} else {
 			req.Header.Set("If-Match", etag)
@@ -185,16 +217,25 @@ func request(ctx context.Context, client *http.Client, method string, u *url.URL
 		return nil, "", false, nil
 	}
 	if resp.StatusCode == 409 || resp.StatusCode == 412 {
-		return nil, "", false, errors.New("sync conflict: remote bundle changed during sync; retry")
+		return nil, "", false, &preconditionError{statusCode: resp.StatusCode}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, "", false, fmt.Errorf("S3 returned HTTP %d; check bucket permissions and region", resp.StatusCode)
 	}
-	b, err := io.ReadAll(io.LimitReader(resp.Body, MaxBytes+1))
+	reader := io.Reader(resp.Body)
+	if strings.EqualFold(strings.TrimSpace(resp.Header.Get("Content-Encoding")), "gzip") {
+		gz, gzErr := gzip.NewReader(resp.Body)
+		if gzErr != nil {
+			return nil, "", false, errors.New("S3 gzip response unreadable")
+		}
+		defer func() { _ = gz.Close() }()
+		reader = gz
+	}
+	b, err := io.ReadAll(io.LimitReader(reader, MaxBytes+1))
 	if err != nil || len(b) > MaxBytes {
 		return nil, "", false, errors.New("S3 response unreadable or exceeds 32 MiB")
 	}
-	return b, resp.Header.Get("ETag"), true, nil
+	return b, normalizeETag(resp.Header.Get("ETag")), true, nil
 }
 
 // Sync returns an adoption plan. Persist the returned baseline ONLY after the
@@ -218,6 +259,7 @@ func SyncWithResolution(ctx context.Context, s Settings, c Credentials, local Bu
 		return Result{}, errors.New("S3 sync is disabled")
 	}
 	if !res.IsEmpty() {
+		reviewedETag = normalizeETag(reviewedETag)
 		if (res.Choice != ChoiceNone && res.Choice != ChoiceUseDevice && res.Choice != ChoiceUseCloud) || reviewedETag == "" {
 			return Result{}, errors.New("invalid S3 conflict resolution request")
 		}
@@ -238,7 +280,7 @@ func SyncWithResolution(ctx context.Context, s Settings, c Credentials, local Bu
 		base = Baseline{}
 	}
 	if client == nil {
-		client = &http.Client{Timeout: 30 * time.Second}
+		client = &http.Client{Timeout: 30 * time.Second, Transport: s3DefaultTransport}
 	}
 	safe := *client
 	safe.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
@@ -261,7 +303,7 @@ func SyncWithResolution(ctx context.Context, s Settings, c Credentials, local Bu
 	// Excluded conf: merge as if this device held the bucket's conf, so it is
 	// preserved for others, then hand the caller back its own conf so its
 	// adoption sees no conf change.
-	caller := local
+	caller, origBase := local, base
 	if !s.ConfIncluded() {
 		local, base = withConf(local, remote), withoutConfBaseline(base)
 	}
@@ -299,6 +341,38 @@ func SyncWithResolution(ctx context.Context, s Settings, c Credentials, local Bu
 			return result, nil
 		}
 		if _, _, _, err = request(ctx, &safe, "PUT", u, next, c, s.Region, etag); err != nil {
+			var preErr *preconditionError
+			if errors.As(err, &preErr) {
+				if freshRaw, freshETag, freshExists, getErr := request(ctx, &safe, "GET", u, nil, c, s.Region, ""); getErr == nil {
+					freshObserved := AbsentETag
+					freshRemote := Bundle{Version: 1, Files: map[string]string{}}
+					decodeOK := true
+					if freshExists {
+						if freshETag != "" {
+							freshObserved = freshETag
+						}
+						if decoded, decErr := Decode(string(freshRaw)); decErr == nil {
+							freshRemote = decoded
+						} else {
+							decodeOK = false
+						}
+					}
+					if decodeOK && freshObserved != observedETag {
+						checkLocal, checkBase := caller, origBase
+						if !s.ConfIncluded() {
+							checkLocal, checkBase = withConf(caller, freshRemote), withoutConfBaseline(origBase)
+						}
+						_, _, freshMergeErr := MergeWithResolution(checkLocal, freshRemote, checkBase, Resolution{})
+						var conflictErr *ConflictError
+						if errors.As(freshMergeErr, &conflictErr) {
+							conflictErr.ETag = freshObserved
+							return Result{}, conflictErr
+						}
+					} else if freshExists && freshObserved == observedETag {
+						return Result{}, fmt.Errorf("S3 conditional write rejected (HTTP %d) with unchanged ETag %s", preErr.statusCode, observedETag)
+					}
+				}
+			}
 			return Result{}, err
 		}
 		result.Uploaded = true

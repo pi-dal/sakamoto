@@ -1,6 +1,8 @@
 package sourcesync_test
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -574,4 +576,178 @@ func TestSyncWithResolutionResolvesMainConfAndDeletionConflicts(t *testing.T) {
 func quoteJSON(s string) string {
 	replacer := strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`)
 	return `"` + replacer.Replace(s) + `"`
+}
+
+func TestSyncWithResolutionNormalizesWeakETagAndDisablesGzipTransform(t *testing.T) {
+	var (
+		mu              sync.Mutex
+		stored          = []byte(`{"version":1,"main_conf":"conf/imported.conf","files":{"conf/imported.conf":` + quoteJSON(confCloud) + `,"nodes.txt":` + quoteJSON(nodeB) + `}}`)
+		strongETag      = `"r2-strong-1"`
+		alwaysWeakOnGet bool
+		puts            int
+		getEncodings    []string
+	)
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch req.Method {
+		case http.MethodGet:
+			ae := req.Header.Get("Accept-Encoding")
+			getEncodings = append(getEncodings, ae)
+			w.Header().Set("Content-Type", "application/json")
+			// Simulate Cloudflare R2 / edge dynamic gzip compression:
+			// whenever Accept-Encoding contains gzip (or a proxy forces weak ETag),
+			// GET returns W/"<strongETag>" while PUT If-Match requires strong comparison.
+			if strings.Contains(strings.ToLower(ae), "gzip") {
+				w.Header().Set("Content-Encoding", "gzip")
+				w.Header().Set("ETag", "W/"+strongETag)
+				var buf bytes.Buffer
+				gz := gzip.NewWriter(&buf)
+				_, _ = gz.Write(stored)
+				_ = gz.Close()
+				_, _ = w.Write(buf.Bytes())
+				return
+			}
+			if alwaysWeakOnGet {
+				w.Header().Set("ETag", "W/"+strongETag)
+			} else {
+				w.Header().Set("ETag", strongETag)
+			}
+			_, _ = w.Write(stored)
+		case http.MethodPut:
+			ifMatch := req.Header.Get("If-Match")
+			// RFC 9110 §13.1.1 & Cloudflare R2 PutObject: If-Match uses strong
+			// comparison; any W/ weak validator fails with 412 Precondition Failed.
+			if strings.HasPrefix(ifMatch, "W/") || strings.HasPrefix(ifMatch, "w/") || ifMatch != strongETag {
+				http.Error(w, "PreconditionFailed: weak or mismatched If-Match "+ifMatch, http.StatusPreconditionFailed)
+				return
+			}
+			body, _ := io.ReadAll(req.Body)
+			puts++
+			stored = body
+			strongETag = fmt.Sprintf(`"r2-strong-%d"`, puts+1)
+			w.Header().Set("ETag", strongETag)
+		default:
+			http.Error(w, req.Method, http.StatusMethodNotAllowed)
+		}
+	}))
+	defer server.Close()
+
+	// Use a standard http.Client cloned from server.Client()'s TLS config WITHOUT
+	// DisableCompression=true (mirroring http.DefaultTransport in production).
+	defaultLikeTransport := server.Client().Transport.(*http.Transport).Clone()
+	defaultLikeTransport.DisableCompression = false
+	prodClient := &http.Client{Transport: defaultLikeTransport}
+
+	settings := sourcesync.Settings{Enabled: true, Endpoint: server.URL, Region: "auto", Bucket: "bucket", Prefix: "sakamoto"}
+	creds := sourcesync.Credentials{AccessKey: "test-access", SecretKey: "test-secret"}
+	local := sourcesync.Bundle{
+		Version:  1,
+		MainConf: "conf/imported.conf",
+		Files: map[string]string{
+			"conf/imported.conf": confDevice,
+			"nodes.txt":          nodeA,
+		},
+	}
+
+	_, err := sourcesync.Sync(context.Background(), settings, creds, local, sourcesync.Baseline{}, prodClient)
+	var conflictErr *sourcesync.ConflictError
+	if !errors.As(err, &conflictErr) {
+		t.Fatalf("expected *ConflictError on initial sync, got %v", err)
+	}
+	if conflictErr.ETag != `"r2-strong-1"` {
+		t.Fatalf("expected normalized strong ETag %q, got %q", `"r2-strong-1"`, conflictErr.ETag)
+	}
+
+	// Even if an intermediary unconditionally emits W/"..." on GET and caller passes W/"..." as reviewedETag,
+	// SyncWithResolution must normalize both sides and send strong If-Match on PUT.
+	mu.Lock()
+	alwaysWeakOnGet = true
+	mu.Unlock()
+
+	res, err := sourcesync.SyncWithResolution(context.Background(), settings, creds, local, sourcesync.Baseline{}, sourcesync.Resolution{
+		Files: map[string]sourcesync.FileResolution{
+			"conf/imported.conf": {Action: sourcesync.ActionUseDevice},
+			"nodes.txt":          {Action: sourcesync.ActionUseCloud},
+		},
+	}, `W/"r2-strong-1"`, prodClient)
+	if err != nil {
+		t.Fatalf("SyncWithResolution against R2 weak-ETag endpoint failed: %v", err)
+	}
+	if !res.Uploaded || puts != 1 {
+		t.Fatalf("expected 1 successful conditional PUT, uploaded=%v puts=%d", res.Uploaded, puts)
+	}
+	for i, enc := range getEncodings {
+		if enc != "identity" {
+			t.Fatalf("GET #%d expected Accept-Encoding=identity to prevent edge gzip ETag weakening, got %q", i+1, enc)
+		}
+	}
+}
+
+func TestSyncWithResolutionRefreshesConflictSnapshotOnMidFlightPut412(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		stored         = []byte(`{"version":1,"main_conf":"conf/imported.conf","files":{"conf/imported.conf":` + quoteJSON(confCloud) + `}}`)
+		currentETag    = `"raced-etag-1"`
+		mutatedMidSync bool
+		puts           int
+	)
+	const racedCloudConf = "[General]\nbypass-system = true\n[Rule]\nDOMAIN,cloud-raced-v2.example,PROXY\nFINAL,DIRECT\n"
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch req.Method {
+		case http.MethodGet:
+			w.Header().Set("ETag", currentETag)
+			_, _ = w.Write(stored)
+		case http.MethodPut:
+			if !mutatedMidSync {
+				// Simulate another device landing a PUT right between our GET and PUT.
+				mutatedMidSync = true
+				stored = []byte(`{"version":1,"main_conf":"conf/imported.conf","files":{"conf/imported.conf":` + quoteJSON(racedCloudConf) + `}}`)
+				currentETag = `"raced-etag-2"`
+			}
+			if req.Header.Get("If-Match") != currentETag {
+				http.Error(w, "PreconditionFailed", http.StatusPreconditionFailed)
+				return
+			}
+			body, _ := io.ReadAll(req.Body)
+			puts++
+			stored = body
+			currentETag = `"raced-etag-3"`
+			w.Header().Set("ETag", currentETag)
+		default:
+			http.Error(w, req.Method, http.StatusMethodNotAllowed)
+		}
+	}))
+	defer server.Close()
+
+	settings := sourcesync.Settings{Enabled: true, Endpoint: server.URL, Region: "auto", Bucket: "bucket", Prefix: "sakamoto"}
+	creds := sourcesync.Credentials{AccessKey: "test-access", SecretKey: "test-secret"}
+	local := sourcesync.Bundle{
+		Version:  1,
+		MainConf: "conf/imported.conf",
+		Files:    map[string]string{"conf/imported.conf": confDevice},
+	}
+
+	_, err := sourcesync.SyncResolved(context.Background(), settings, creds, local, sourcesync.Baseline{}, sourcesync.ChoiceUseDevice, `"raced-etag-1"`, server.Client())
+	var conflictErr *sourcesync.ConflictError
+	if !errors.As(err, &conflictErr) {
+		t.Fatalf("expected refreshed *ConflictError on mid-flight PUT 412 so mobile client updates reviewedETag, got %T (%v)", err, err)
+	}
+	if conflictErr.ETag != `"raced-etag-2"` {
+		t.Fatalf("expected refreshed ETag %q, got %q", `"raced-etag-2"`, conflictErr.ETag)
+	}
+	if len(conflictErr.Files) != 1 || conflictErr.Files[0].Remote != racedCloudConf {
+		t.Fatalf("expected refreshed remote snapshot %q, got %+v", racedCloudConf, conflictErr.Files)
+	}
+
+	// Second apply with the refreshed conflictErr.ETag must now succeed cleanly.
+	res, err := sourcesync.SyncResolved(context.Background(), settings, creds, local, sourcesync.Baseline{}, sourcesync.ChoiceUseDevice, conflictErr.ETag, server.Client())
+	if err != nil {
+		t.Fatalf("retry with refreshed ETag failed: %v", err)
+	}
+	if !res.Uploaded || puts != 1 {
+		t.Fatalf("expected retry PUT to upload once, uploaded=%v puts=%d", res.Uploaded, puts)
+	}
 }

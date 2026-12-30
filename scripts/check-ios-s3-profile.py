@@ -89,7 +89,11 @@ class Endpoint(SignedFixtureEndpoint):
                         break
                     time.sleep(.05)
         self.send_response(200)
-        self.send_header('ETag', etags.get(self.path, '"fixture"'))
+        if prefix == 'conf-conflict' and self.path in etags:
+            assert self.headers.get('Accept-Encoding') == 'identity', self.headers.get('Accept-Encoding')
+            self.send_header('ETag', 'W/' + etags[self.path])
+        else:
+            self.send_header('ETag', etags.get(self.path, '"fixture"'))
         self.end_headers()
         try:
             self.wfile.write(objects[self.path])
