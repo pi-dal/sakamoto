@@ -35,6 +35,24 @@ activation.
 
 ## Core stability and repair
 
+iOS **0.1.40 (50)** eliminates pre-edit UI stalls on large `.conf` conflict sets,
+fixes the 3-item individual-selection **Apply** deadlock, and distills the
+**Conflicts** overview and structured editors (`SyncConflictResolverView`,
+`ConfStructuredEditorView`, `SyncSourceCombiner`, `SyncConflictEditing`,
+`S3SyncModel`). Opening **Resolve conflicting files…** no longer eagerly
+instantiates editor destinations or parses full documents during `body`
+renders: summaries now use zero-allocation UTF-8 byte scanners (`< 2 ms` across
+12,000+ `.conf` lines), and structured editors load lazily via value-based
+`NavigationStack` navigation only when **Edit** is tapped. Each visible conflict
+row maps 1:1 to a `SyncConflictUnit` with an explicit choice bar that
+deterministically reconciles `selectedMainConf` (including valid empty `""`
+when accepting remote removal of an active local `.conf`) and clears stale
+candidate `mainConf` checks during `S3SyncModel.validateResolutionPlan`. The
+overview is distilled to a single-row **All files** batch bar plus a unified
+**Conflicting files** card that fits all four source categories on one screen
+without scrolling. Recovery policy, VPN behavior and native sing-box versions
+are unchanged.
+
 iOS **0.1.39 (49)** upgrades sync conflict resolution in **Settings → S3 Sync**
 and **Settings → iCloud Sync** with direct per-source file selection (**Use**),
 `O(N)` semantic **Combine**, and structured item-level editors
