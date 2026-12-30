@@ -35,6 +35,22 @@ activation.
 
 ## Core stability and repair
 
+iOS **0.1.41 (51)** fixes `sync conflict: remote bundle changed during sync`
+(`HTTP 412 Precondition Failed`) when applying conflict resolutions against
+Cloudflare R2 and other S3-compatible stores behind dynamic compression
+(`pkg/sourcesync`, rebuilt `Libbox.xcframework`, `S3SyncModel`). Go's default
+HTTP transport previously sent `Accept-Encoding: gzip` on `GET
+.../sources-v1.json`, causing Cloudflare R2 to dynamically compress
+`application/json` responses and return weak validators (`ETag: W/"..."`) that
+never match RFC 9110 strong `If-Match` preconditions on `PutObject`. `sourcesync`
+now sends `Accept-Encoding: identity` with compression disabled on its default
+transport, normalizes weak `W/` / `w/` ETag prefixes across `GET`,
+`reviewedETag`, and `If-Match` writes, and automatically re-fetches and returns
+a refreshed `*ConflictError` snapshot if a genuine mid-flight `409`/`412` write
+race occurs between `GET` and `PUT` so the conflict sheet updates its ETag in
+place instead of stalling. Recovery policy, VPN behavior and native sing-box
+versions are unchanged.
+
 iOS **0.1.40 (50)** eliminates pre-edit UI stalls on large `.conf` conflict sets,
 fixes the 3-item individual-selection **Apply** deadlock, and distills the
 **Conflicts** overview and structured editors (`SyncConflictResolverView`,
