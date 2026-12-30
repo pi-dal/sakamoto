@@ -30,7 +30,7 @@ const configRepairCapability = "configuration-repair-v1"
 const ChainExitCapability = "generic-chain-exit-v1"
 const RegionalDNSCapability = "regional-dns-v6"
 const TailscaleOptimizeCapability = recovery.TailscaleOptimizeCapability
-const GeneratorVersion = "0.2.38"
+const GeneratorVersion = "0.2.39"
 
 func VersionOlderThan(got, want string) bool {
 	return recovery.VersionOlderThan(got, want)

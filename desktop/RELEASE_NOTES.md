@@ -1,3 +1,13 @@
+# Desktop 0.2.39
+
+Configuration regeneration on macOS now checks the running background supervisor before rewriting `config.json`:
+
+- Rejects `sakamoto repair --regenerate` with `service_upgrade_required` when the resident supervisor's generator version lags the installed binary or lacks `tailscale-optimize-v1`, preserving active `direct-tailscale` and `ts-dns` interface bindings instead of silently applying a legacy config.
+- Reports `generator_version` in supervisor `info` and regeneration repair results, and routes lagging resident supervisors to **Update service and apply…** in the desktop client.
+- Updates `sakamoto service-update --check` to verify the live running supervisor (and watcher when present) over their control sockets against the installed binary version, capability set, and launchd executable path.
+
+After upgrading the CLI or desktop app, run `sakamoto service-update --reconnect --regenerate` in a terminal to align the resident background service before regenerating configurations.
+
 # Desktop 0.2.38
 
 S3 sync now handles weak ETags from Cloudflare R2. Local edits can upload without a false HTTP 412 conflict, while a concurrent remote change still blocks the upload.
