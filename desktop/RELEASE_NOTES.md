@@ -1,3 +1,11 @@
+# Desktop 0.2.38
+
+S3 sync now handles weak ETags from Cloudflare R2. Local edits can upload without a false HTTP 412 conflict, while a concurrent remote change still blocks the upload.
+
+On macOS, set the top-level option `s3_auto_apply: true` in `sakamoto.yaml` to apply newly downloaded sources to a running tunnel. This is off by default. Manual sync, uploads and unchanged passes leave the tunnel alone. A stopped or disconnecting tunnel stays disconnected.
+
+Update the installed watcher and background service to use automatic apply. Older services leave the downloads staged for manual regeneration. Failed verification and rollback are reported as errors.
+
 # Desktop 0.2.37
 
 This energy-efficiency release eliminates idle polling, subprocess forks,
