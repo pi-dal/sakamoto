@@ -29,6 +29,12 @@ const configRepairCapability = "configuration-repair-v1"
 // ChainExitCapability confirms the supervisor honors explicit protocol-independent exits.
 const ChainExitCapability = "generic-chain-exit-v1"
 const RegionalDNSCapability = "regional-dns-v6"
+const TailscaleOptimizeCapability = recovery.TailscaleOptimizeCapability
+const GeneratorVersion = "0.2.38"
+
+func VersionOlderThan(got, want string) bool {
+	return recovery.VersionOlderThan(got, want)
+}
 
 type repairFailure struct {
 	problem string

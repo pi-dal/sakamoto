@@ -40,6 +40,7 @@ type RepairResult struct {
 	Detail            string `json:"detail"`
 	Problem           string `json:"problem,omitempty"`
 	Stage             string `json:"stage,omitempty"`
+	GeneratorVersion  string `json:"generator_version,omitempty"`
 	UpgradeRequired   bool   `json:"upgrade_required,omitempty"`
 	FallbackAvailable bool   `json:"fallback_available,omitempty"`
 }
@@ -84,6 +85,9 @@ func (s *Server) repair(ctx context.Context, options RepairOptions) (result Repa
 	s.mu.Lock()
 	child, gen, running := s.child, s.restarts, s.runningLocked()
 	oldDone := s.childDone
+	if options.Regenerate {
+		result.GeneratorVersion = s.version
+	}
 	// A disconnect marks stopRequested before waiting for the lifecycle lock.
 	// Do not compete with it even if the child is still alive.
 	if options.OnlyIfRunning && (!running || s.stopRequested) {

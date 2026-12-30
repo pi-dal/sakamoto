@@ -100,13 +100,19 @@ func parseRecoveryInfoReply(reply string, path string, cfg *config.Config, check
 		return true, false, false
 	}
 	var info struct {
-		Capabilities []string `json:"capabilities"`
-		Working      struct {
+		Version          string   `json:"version"`
+		GeneratorVersion string   `json:"generator_version"`
+		Capabilities     []string `json:"capabilities"`
+		Working          struct {
 			Present bool `json:"receipt_present"`
 		} `json:"known_working"`
 	}
 	if json.Unmarshal([]byte(reply), &info) != nil || info.Capabilities == nil {
 		return false, false, false
+	}
+	supervisorGenVersion := info.GeneratorVersion
+	if supervisorGenVersion == "" {
+		supervisorGenVersion = info.Version
 	}
 	chainSupported := false
 	for _, capability := range info.Capabilities {
@@ -116,6 +122,12 @@ func parseRecoveryInfoReply(reply string, path string, cfg *config.Config, check
 		if capability == "configuration-repair-v1" {
 			supported = true
 		}
+	}
+	if svc.VersionOlderThan(supervisorGenVersion, svc.GeneratorVersion) {
+		supported = false
+	}
+	if cfg != nil && cfg.TailscaleOptimize && !slices.Contains(info.Capabilities, svc.TailscaleOptimizeCapability) {
+		supported = false
 	}
 	if cfg != nil && cfg.ChainEnabled && (cfg.ChainExit != "" || cfg.SocksExit != "") && !chainSupported {
 		supported = false

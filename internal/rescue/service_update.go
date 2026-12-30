@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -18,7 +19,7 @@ import (
 
 // Only the canonical, already installed supervisor is replaced. Legacy label
 // migration and installation of a missing service remain separate operations.
-type ServiceUpdatePaths struct{ Runtime, Plist, Install, Source, RescueSource string }
+type ServiceUpdatePaths struct{ Runtime, Plist, Install, Source, RescueSource, Version string }
 type ServiceUpdateResult struct {
 	Updated    bool   `json:"updated"`
 	Backup     string `json:"backup,omitempty"`
@@ -75,29 +76,112 @@ func servicePlist(ctx context.Context, p ServiceUpdatePaths, sys System) (map[st
 	}
 	return plist, nil
 }
-func CheckServiceUpdate(ctx context.Context, p ServiceUpdatePaths, sys System) error {
+func checkServiceUpdatePlist(ctx context.Context, p ServiceUpdatePaths, sys System) (map[string]any, error) {
 	if !filepath.IsAbs(p.Runtime) || filepath.Clean(p.Runtime) != p.Runtime {
-		return errors.New("service update requires an absolute canonical runtime directory")
+		return nil, errors.New("service update requires an absolute canonical runtime directory")
 	}
 	if recovery.Held(p.Runtime) {
-		return errors.New("maintenance is held; resume deliberately before updating services")
+		return nil, errors.New("maintenance is held; resume deliberately before updating services")
 	}
 	found, err := inspectJob(ctx, sys, "system/dev.sakamoto.daemon", p.Runtime)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if !found {
-		return errors.New("no canonical running supervisor found; use setup or the legacy migration procedure")
+		return nil, errors.New("no canonical running supervisor found; use setup or the legacy migration procedure")
 	}
 	legacy, err := inspectJob(ctx, sys, "system/dev.pi-dal.sing-box", p.Runtime)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if legacy {
-		return errors.New("duplicate supervisor jobs; inspect before updating")
+		return nil, errors.New("duplicate supervisor jobs; inspect before updating")
 	}
-	if _, err = servicePlist(ctx, p, sys); err != nil {
+	return servicePlist(ctx, p, sys)
+}
+
+func CheckServiceUpdate(ctx context.Context, p ServiceUpdatePaths, sys System) error {
+	_, err := checkServiceUpdatePlist(ctx, p, sys)
+	return err
+}
+
+func canonicalExecutablePath(path string) string {
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		return filepath.Clean(resolved)
+	}
+	return filepath.Clean(path)
+}
+
+// CheckServiceCurrent verifies both launchd/plist preflight and that the live
+// resident supervisor (plus watcher when its control socket is present) matches
+// the installed binary version and configured executable.
+func CheckServiceCurrent(ctx context.Context, p ServiceUpdatePaths, sys System) error {
+	plist, err := checkServiceUpdatePlist(ctx, p, sys)
+	if err != nil {
 		return err
+	}
+	if strings.TrimSpace(p.Version) == "" {
+		return errors.New("service update check requires an expected binary version")
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	raw, err := control(probeCtx, p.Runtime, "info")
+	cancel()
+	if err != nil {
+		return fmt.Errorf("service update required: running supervisor is unreachable on control socket: %w", err)
+	}
+	if strings.HasPrefix(raw, "unknown:") {
+		return fmt.Errorf("service update required: running supervisor uses legacy protocol without version info (installed binary is %s); run sakamoto service-update --reconnect", p.Version)
+	}
+	var info struct {
+		Version      string   `json:"version"`
+		Capabilities []string `json:"capabilities"`
+		Supervisor   struct {
+			Executable string `json:"executable"`
+			PID        int    `json:"pid"`
+		} `json:"supervisor"`
+	}
+	if err := json.Unmarshal([]byte(raw), &info); err != nil {
+		return fmt.Errorf("service update required: running supervisor returned invalid info (installed binary is %s); run sakamoto service-update --reconnect", p.Version)
+	}
+	if strings.TrimSpace(info.Version) == "" {
+		return fmt.Errorf("service update required: running supervisor did not report a version (installed binary is %s); run sakamoto service-update --reconnect", p.Version)
+	}
+	if recovery.VersionOlderThan(info.Version, p.Version) {
+		return fmt.Errorf("service update required: running supervisor version %s lags installed binary %s; run sakamoto service-update --reconnect", info.Version, p.Version)
+	}
+	if info.Version != p.Version {
+		return fmt.Errorf("running supervisor version %s differs from installed binary %s", info.Version, p.Version)
+	}
+	if !slices.Contains(info.Capabilities, "configuration-repair-v1") || !slices.Contains(info.Capabilities, recovery.TailscaleOptimizeCapability) {
+		return fmt.Errorf("service update required: running supervisor lacks current generator capabilities (installed binary is %s); run sakamoto service-update --reconnect", p.Version)
+	}
+	if info.Supervisor.PID <= 0 {
+		return errors.New("running supervisor did not report a valid process identity")
+	}
+	plistExec, _ := plist["ProgramArguments"].([]any)[0].(string)
+	if info.Supervisor.Executable != "" && plistExec != "" && canonicalExecutablePath(info.Supervisor.Executable) != canonicalExecutablePath(plistExec) {
+		return fmt.Errorf("service update required: running supervisor executable %s differs from launchd plist %s; run sakamoto service-update --reconnect", info.Supervisor.Executable, plistExec)
+	}
+	watchSocket := filepath.Join(p.Runtime, "watch.sock")
+	if _, err := os.Lstat(watchSocket); err == nil {
+		wCtx, wCancel := context.WithTimeout(ctx, 2*time.Second)
+		wRaw, wErr := socketControl(wCtx, watchSocket, "info")
+		wCancel()
+		if wErr != nil {
+			return fmt.Errorf("service update required: running watcher is unreachable on control socket: %w", wErr)
+		}
+		var wInfo struct {
+			Version string `json:"version"`
+		}
+		if json.Unmarshal([]byte(wRaw), &wInfo) != nil || strings.TrimSpace(wInfo.Version) == "" {
+			return fmt.Errorf("service update required: running watcher uses legacy protocol without version info (installed binary is %s); run sakamoto service-update --reconnect", p.Version)
+		}
+		if recovery.VersionOlderThan(wInfo.Version, p.Version) {
+			return fmt.Errorf("service update required: running watcher version %s lags installed binary %s; run sakamoto service-update --reconnect", wInfo.Version, p.Version)
+		}
+		if wInfo.Version != p.Version {
+			return fmt.Errorf("running watcher version %s differs from installed binary %s", wInfo.Version, p.Version)
+		}
 	}
 	return nil
 }
@@ -384,13 +468,14 @@ func UpdateService(ctx context.Context, p ServiceUpdatePaths, sys System) (out S
 	for {
 		raw, e := control(readyCtx, p.Runtime, "info")
 		var info struct {
+			Version      string   `json:"version"`
 			Capabilities []string `json:"capabilities"`
 			Supervisor   struct {
 				Executable string `json:"executable"`
 				PID        int    `json:"pid"`
 			} `json:"supervisor"`
 		}
-		if e == nil && json.Unmarshal([]byte(raw), &info) == nil && info.Supervisor.Executable == current && info.Supervisor.PID > 0 {
+		if e == nil && json.Unmarshal([]byte(raw), &info) == nil && info.Supervisor.Executable == current && info.Supervisor.PID > 0 && (p.Version == "" || info.Version == p.Version) {
 			for _, capability := range info.Capabilities {
 				if capability == "configuration-repair-v1" {
 					out.Updated = true

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"os/user"
@@ -56,17 +57,16 @@ func runServiceUpdate(ctx context.Context, path string, args []string) error {
 	if err != nil {
 		return err
 	}
-	paths := rescue.ServiceUpdatePaths{Runtime: filepath.Dir(absolute), Plist: "/Library/LaunchDaemons/dev.sakamoto.daemon.plist", Install: "/Library/Application Support/Sakamoto", Source: binary}
+	paths := rescue.ServiceUpdatePaths{Runtime: filepath.Dir(absolute), Plist: "/Library/LaunchDaemons/dev.sakamoto.daemon.plist", Install: "/Library/Application Support/Sakamoto", Source: binary, Version: version}
 	sys, err := rescue.NativeSystem(paths.Runtime)
 	if err != nil {
 		return err
 	}
+	if *check {
+		return checkServiceUpdateCommand(ctx, paths, sys, os.Stdout)
+	}
 	if err = rescue.CheckServiceUpdate(ctx, paths, sys); err != nil {
 		return err
-	}
-	if *check {
-		fmt.Println("Service update preflight passed. The installed runtime and launchd job match; no changes made.")
-		return nil
 	}
 	script, err := setupScript(binary)
 	if err != nil {
@@ -228,4 +228,12 @@ func runServiceUpdate(ctx context.Context, path string, args []string) error {
 		fmt.Println("Background supervisor and watcher updated. The VPN remains disconnected; apply saved configuration when connecting.")
 	}
 	return nil
+}
+
+func checkServiceUpdateCommand(ctx context.Context, paths rescue.ServiceUpdatePaths, sys rescue.System, out io.Writer) error {
+	if err := rescue.CheckServiceCurrent(ctx, paths, sys); err != nil {
+		return err
+	}
+	_, err := fmt.Fprintf(out, "Service update preflight passed. Installed binary and running supervisor match (%s); no changes made.\n", paths.Version)
+	return err
 }

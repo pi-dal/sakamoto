@@ -300,7 +300,7 @@ func TestControllerConfigAndRegionalDNSCacheByStat(t *testing.T) {
 	defer func() { _ = os.RemoveAll(dir) }()
 
 	infoNoChainOrRegional, _ := json.Marshal(map[string]any{
-		"capabilities": []string{"native-dns-v1", "configuration-repair-v1"},
+		"capabilities": []string{"native-dns-v1", "configuration-repair-v1", svc.TailscaleOptimizeCapability},
 		"known_working": map[string]any{
 			"receipt_present": false,
 		},

@@ -40,6 +40,7 @@ func RepairAt(ctx context.Context, cfgPath string, options RepairOptions) (Repai
 			}
 		}
 	}
+	var supervisorGenVersion string
 	if options.Fallback || options.Regenerate || options.OnlyIfRunning {
 		infoCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 		reply, err := SendToContext(infoCtx, filepath.Join(filepath.Dir(cfgPath), SockName), "info")
@@ -48,9 +49,15 @@ func RepairAt(ctx context.Context, cfgPath string, options RepairOptions) (Repai
 			return repairConnectionFailure(ctx, err)
 		}
 		var info struct {
-			Capabilities []string `json:"capabilities"`
+			Version          string   `json:"version"`
+			GeneratorVersion string   `json:"generator_version"`
+			Capabilities     []string `json:"capabilities"`
 		}
 		_ = json.Unmarshal([]byte(reply), &info)
+		supervisorGenVersion = info.GeneratorVersion
+		if supervisorGenVersion == "" {
+			supervisorGenVersion = info.Version
+		}
 		if options.OnlyIfRunning && !slices.Contains(info.Capabilities, runningRepairCapability) {
 			return runningRepairUnsupported()
 		}
@@ -68,13 +75,27 @@ func RepairAt(ctx context.Context, cfgPath string, options RepairOptions) (Repai
 			return result, errors.New(result.Detail)
 		}
 		if options.Regenerate {
-			if cfg, err := config.Load(cfgPath); err == nil && cfg.ChainEnabled && (cfg.ChainExit != "" || cfg.SocksExit != "") && !chainAvailable {
-				result := RepairResult{State: "failed", Action: "none", Stage: "prepare", Problem: "service_upgrade_required", UpgradeRequired: true, Detail: "update the background service before applying the configured chain exit"}
+			if VersionOlderThan(supervisorGenVersion, GeneratorVersion) {
+				detail := fmt.Sprintf("running supervisor generator (%s) is older than installed (%s); update the background service before regenerating", supervisorGenVersion, GeneratorVersion)
+				result := RepairResult{State: "failed", Action: "none", Stage: "prepare", Problem: "service_upgrade_required", UpgradeRequired: true, GeneratorVersion: supervisorGenVersion, Detail: detail}
 				return result, errors.New(result.Detail)
+			}
+			if cfg, err := config.Load(cfgPath); err == nil {
+				if cfg.ChainEnabled && (cfg.ChainExit != "" || cfg.SocksExit != "") && !chainAvailable {
+					result := RepairResult{State: "failed", Action: "none", Stage: "prepare", Problem: "service_upgrade_required", UpgradeRequired: true, GeneratorVersion: supervisorGenVersion, Detail: "update the background service before applying the configured chain exit"}
+					return result, errors.New(result.Detail)
+				}
+				if cfg.TailscaleOptimize && !slices.Contains(info.Capabilities, TailscaleOptimizeCapability) {
+					result := RepairResult{State: "failed", Action: "none", Stage: "prepare", Problem: "service_upgrade_required", UpgradeRequired: true, GeneratorVersion: supervisorGenVersion, Detail: "update the background service before regenerating with Tailscale optimization"}
+					return result, errors.New(result.Detail)
+				}
 			}
 		}
 		if !available {
 			result := RepairResult{State: "failed", Action: "none", Stage: "prepare", Problem: "service_upgrade_required", UpgradeRequired: true, Detail: "running supervisor cannot recover configurations; update the background service while disconnected"}
+			if options.Regenerate {
+				result.GeneratorVersion = supervisorGenVersion
+			}
 			return result, errors.New(result.Detail)
 		}
 	}
@@ -86,14 +107,24 @@ func RepairAt(ctx context.Context, cfgPath string, options RepairOptions) (Repai
 	var result RepairResult
 	if strings.HasPrefix(reply, "unknown:") {
 		// A supervisor replacement between info and repair must not turn a
-		// conditional restart into an unconditional legacy connect.
+		// conditional restart or configuration replacement into a legacy connect.
 		if options.OnlyIfRunning {
 			return runningRepairUnsupported()
+		}
+		if options.Fallback || options.Regenerate {
+			result := RepairResult{State: "failed", Action: "none", Stage: "prepare", Problem: "service_upgrade_required", UpgradeRequired: true, Detail: "running supervisor cannot recover configurations; update the background service while disconnected"}
+			if options.Regenerate {
+				result.GeneratorVersion = supervisorGenVersion
+			}
+			return result, errors.New(result.Detail)
 		}
 		return repairLegacy(ctx, cfgPath, options)
 	}
 	if err = json.Unmarshal([]byte(reply), &result); err != nil {
 		return RepairResult{State: "failed", Action: "none", Problem: "service_response_invalid"}, errors.New("supervisor returned an invalid repair response")
+	}
+	if options.Regenerate && result.GeneratorVersion == "" {
+		result.GeneratorVersion = supervisorGenVersion
 	}
 	if !result.Verified {
 		return result, errors.New(result.Detail)

@@ -72,7 +72,7 @@ type Server struct {
 
 func NewServer(cfgPath, workDir string) *Server {
 	s := &Server{cfgPath: cfgPath, workDir: workDir, dnsRun: sysdns.Networksetup, dnsActivateRun: sysdns.NetworksetupContext, dnsProbeContext: sysdns.ProbeContext, dnsPorts: sysdns.PortsFree, vpnConnected: shadowrocketVPNConnected, utunSignature: activeUtunSignature, conflictInterval: 3 * time.Second, conflictWake: make(chan struct{}, 1), dnsWait: 25 * time.Second,
-		retryDelay: 2 * time.Second, stablePeriod: recovery.StableInterval, version: "development",
+		retryDelay: 2 * time.Second, stablePeriod: recovery.StableInterval, version: GeneratorVersion,
 		command: func(binary, path, dir string) *exec.Cmd {
 			cmd := exec.Command(binary, "run", "-c", path, "-D", dir)
 			// Keep the child cwd aligned with -D: generated config.json uses
